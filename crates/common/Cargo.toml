@@ -1,0 +1,8 @@
+[package]
+name = "rd-common"
+version = "0.1.0"
+edition = "2021"
+description = "Transport and protocol code shared by remotedisk and its helper"
+
+[dependencies]
+libc.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "goodtui"
+version = "0.1.0"
+edition = "2021"
+description = "raspi-config style ncurses dialogs, designed for humans (Rust binding of libgoodtui)"
+links = "goodtui"
+include = ["src/**", "examples/**", "build.rs", "csrc/goodtui.c", "csrc/goodtui.h"]
+
+[dependencies]

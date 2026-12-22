@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/common", "crates/helper", "crates/remotedisk"]
+exclude = ["libgoodtui"]
+
+[workspace.dependencies]
+libc = "0.2"
+rd-common = { path = "crates/common" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"

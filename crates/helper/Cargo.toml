@@ -1,0 +1,9 @@
+[package]
+name = "remotedisk-helper"
+version = "0.1.0"
+edition = "2021"
+description = "Static helper that remotedisk runs on the remote machine (and, for exclusive mode, as root locally)"
+
+[dependencies]
+libc.workspace = true
+rd-common.workspace = true

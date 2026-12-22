@@ -1,0 +1,10 @@
+[package]
+name = "remotedisk"
+version = "0.1.0"
+edition = "2021"
+description = "Mount disks of another Linux machine over SSH"
+
+[dependencies]
+libc.workspace = true
+rd-common.workspace = true
+goodtui = { path = "../../libgoodtui/rust" }

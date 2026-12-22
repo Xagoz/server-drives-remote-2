@@ -1,0 +1,19 @@
+[Unit]
+Description=remotedisk server: disks of this computer for allowed ssh keys
+Documentation=file:@PREFIX@/share/doc/remotedisk/README.md
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=@PREFIX@/lib/remotedisk/helper-@ARCH@ serve
+Restart=always
+RestartSec=2
+# Mounted disks are separate processes. Let them live when this restarts.
+KillMode=process
+RuntimeDirectory=remotedisk
+# Clients come in through sshd. This never needs the network itself.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+
+[Install]
+WantedBy=multi-user.target

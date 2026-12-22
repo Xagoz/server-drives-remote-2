@@ -1,0 +1,14 @@
+[Unit]
+Description=remotedisk client: mount saved disks of other computers
+Documentation=file:@PREFIX@/share/doc/remotedisk/README.md
+
+[Service]
+Type=exec
+ExecStart=@PREFIX@/bin/remotedisk service
+Restart=on-failure
+RestartSec=5
+# Mounted disks are separate processes. Let them live when this restarts.
+KillMode=process
+
+[Install]
+WantedBy=default.target

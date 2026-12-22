@@ -1,0 +1,246 @@
+//! The menus, drawn with libgoodtui.
+use crate::ops::{self, human, Active, Ask, Conn, Disk, Request};
+use crate::ssh::Target;
+use crate::store;
+use goodtui::Tui;
+use rd_common::sys::*;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+struct Ui<'a>(&'a Tui);
+
+impl Ask for Ui<'_> {
+    fn secret(&self, what: &str, wrong: bool) -> Option<String> {
+        let t = if wrong { format!("That did not work, try again.\n\n{what}:") } else { format!("{what}:") };
+        self.0.password("Password", &t)
+    }
+    fn step(&self, msg: &str) {
+        self.0.infobox("Please wait", msg);
+    }
+    fn terminal(&self, f: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        self.0.suspend(|| {
+            // ssh asks its own questions here: passwords, host keys, codes.
+            println!("\nssh needs your input:\n");
+            f()
+        })
+    }
+}
+
+/// Host names from ~/.ssh/config, without patterns.
+fn ssh_hosts() -> Vec<String> {
+    let f = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".ssh/config");
+    let t = fs::read_to_string(f).unwrap_or_default();
+    t.lines()
+        .filter_map(|l| l.trim().split_once(char::is_whitespace))
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .flat_map(|(_, v)| v.split_whitespace().map(String::from).collect::<Vec<_>>())
+        .filter(|h| !h.contains(['*', '?', '!']))
+        .collect()
+}
+
+/// `first`: start with the disks of this computer.
+pub fn run(mut first: Option<Target>) -> Res<()> {
+    let ui = Tui::new("remotedisk").map_err(|e| format!("{e}. See remotedisk --help for the command line."))?;
+    let mut last = 0;
+    loop {
+        if let Some(t) = first.take() {
+            report(&ui, browse(&ui, t));
+        }
+        let mounts = ops::active()?;
+        let mut rows: Vec<(String, String)> = vec![("Connect".into(), "Use a disk of another computer".into())];
+        for m in &mounts {
+            rows.push((m.get("target").into(), format!("{} ({}, {})", m.get("source"), m.get("mode"), m.get("state"))));
+        }
+        let text = if mounts.is_empty() { "Nothing is mounted." } else { "Select a mount to see details or unmount it." };
+        let Some(i) = ui.buttons("Select", "Quit").menu("Remote Disks", text, &rows, last.min(rows.len() - 1)) else { return Ok(()) };
+        last = i;
+        if i == 0 {
+            report(&ui, choose_host(&ui).and_then(|t| t.map_or(Ok(()), |t| browse(&ui, t))));
+        } else {
+            details(&ui, mounts[i - 1].clone());
+        }
+    }
+}
+
+fn report(ui: &Tui, r: Res<()>) {
+    if let Err(e) = r {
+        if e != ops::CANCELLED {
+            ui.msgbox("It did not work", &e);
+        }
+    }
+}
+
+fn choose_host(ui: &Tui) -> Res<Option<Target>> {
+    let mut hosts = store::hosts();
+    for h in ssh_hosts() {
+        if !hosts.iter().any(|x| x.host == h) {
+            hosts.push(Target { host: h, opts: vec![] });
+        }
+    }
+    if !hosts.is_empty() {
+        let key = |t: &Target| t.opts.iter().position(|o| o == "-i").and_then(|i| t.opts.get(i + 1)).map_or(String::new(), |k| format!("key {k}"));
+        let mut rows: Vec<(String, String)> = hosts.iter().map(|h| (h.host.clone(), key(h))).collect();
+        rows.push(("Other...".into(), "Enter a new address".into()));
+        let Some(i) = ui.menu("Computer", "Which computer has the disk?", &rows, 0) else { return Ok(None) };
+        if i < hosts.len() {
+            return Ok(Some(hosts.swap_remove(i)));
+        }
+    }
+    let ask = "Address of the computer that has the disk, as user@host or user@host:port.\nIf it runs the remotedisk server, use remotedisk@host.";
+    let Some(host) = ui.input("Computer", ask, "").filter(|s| !s.trim().is_empty()) else { return Ok(None) };
+    let mut t = Target::parse(&host, vec![])?;
+    let Some(key) = choose_key(ui)? else { return Ok(None) };
+    t.opts.extend(key);
+    Ok(Some(t))
+}
+
+/// The ssh options for a key, none for the default. None = went back.
+fn choose_key(ui: &Tui) -> Res<Option<Vec<String>>> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    // Private keys are the files that have a .pub next to them.
+    let mut keys: Vec<PathBuf> = fs::read_dir(home.join(".ssh")).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "pub")).map(|p| p.with_extension("")).filter(|p| p.is_file()).collect();
+    keys.sort();
+    let mut rows = vec![("Default".to_string(), "Whatever ssh uses by itself, or a password")];
+    rows.extend(keys.iter().map(|k| (k.display().to_string(), "")));
+    rows.push(("Other...".into(), "Enter the file name of a key"));
+    let Some(i) = ui.menu("SSH key", "Which key should be used to log in?", &rows, 0) else { return Ok(None) };
+    let key = match i {
+        0 => return Ok(Some(vec![])),
+        i if i <= keys.len() => keys[i - 1].clone(),
+        _ => match ui.input("SSH key", "File name of the private key:", &home.join(".ssh/").display().to_string()) {
+            Some(k) => k.trim().strip_prefix("~/").map(|r| home.join(r)).unwrap_or(k.trim().into()),
+            None => return Ok(None),
+        },
+    };
+    if !key.is_file() {
+        return Err(format!("There is no file {}", key.display()));
+    }
+    Ok(Some(["-i", &key.display().to_string(), "-o", "IdentitiesOnly=yes"].map(String::from).to_vec()))
+}
+
+/// Connect, list the disks, let the user select one, and mount it.
+fn browse(ui: &Tui, t: Target) -> Res<()> {
+    let ask = Ui(ui);
+    let conn = ops::connect(t.clone(), &ask)?;
+    let _ = store::remember_host(&t);
+    let Some(q) = choose(ui, &conn, &t.host)? else { return Ok(()) };
+    let can_save = conn.can_save(&q).is_ok();
+    let m = ops::mount(conn, &q, &ask)?;
+    let note = if m.note.is_empty() { String::new() } else { format!("\n\n{}", m.note) };
+    let text = format!("The disk is now at\n{}{note}", m.target.display());
+    if !can_save {
+        ui.msgbox("Mounted", &text);
+    } else if ui.menu("Mounted", &text, &[("Only now", ""), ("Always", "Also mount it whenever I log in")], 0) == Some(1) {
+        store::save_mount(&ops::saved(t, &q, &m.target))?;
+    }
+    Ok(())
+}
+
+fn describe(d: &Disk) -> String {
+    let mut p = vec![human(d.size), d.fstype.clone()];
+    p.extend([&d.label, &d.model].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()));
+    if !d.mounted.is_empty() {
+        p.push(format!("at {}", d.mounted));
+    }
+    p.join(", ")
+}
+
+/// Ask what to mount and how. None = the user went back.
+fn choose(ui: &Tui, conn: &Conn, host: &str) -> Res<Option<Request>> {
+    let disks = conn.disks()?;
+    let mut rows: Vec<(String, String)> = disks.iter().map(|d| (d.path.clone(), describe(d))).collect();
+    rows.push(("Folder...".into(), "Any directory on that computer".into()));
+    let Some(i) = ui.menu("Disk", &format!("Disks of {host}:"), &rows, 0) else { return Ok(None) };
+    let what = match disks.get(i) {
+        Some(d) => Ok(d.clone()),
+        None => match ui.input("Folder", "Directory on the remote computer:", "/home") {
+            Some(p) if p.starts_with('/') => Err(p),
+            Some(_) => return Err("The directory must start with /".into()),
+            None => return Ok(None),
+        },
+    };
+    let mut q = Request::new(what);
+    if let Ok(d) = &q.what {
+        q.ro = d.ro;
+        if d.noexclusive.is_empty() {
+            let rows = [
+                ("Shared", "The remote computer can keep using the disk"),
+                ("Exclusive", "Take it over: faster, but only you can use it. Needs sudo here too"),
+            ];
+            let Some(m) = ui.radiolist("Mode", "How do you want to use the disk?", &rows, 0) else { return Ok(None) };
+            q.exclusive = m == 1;
+            if q.exclusive && !d.mounted.is_empty() {
+                let t = format!("{} is mounted at {} on {host}.\n\nUnmount it there now? Programs there lose access to it. It is mounted again when you are finished.", d.path, d.mounted);
+                if !ui.yesno("Unmount on the remote computer", &t) {
+                    return Ok(None);
+                }
+                q.unmount = true;
+            }
+        }
+    }
+    let def = ops::default_target(&conn.ssh.target.host, &q.what).display().to_string();
+    let Some(t) = ui.input("Mount point", "Where should it appear on this computer?", &def) else { return Ok(None) };
+    let t = t.trim();
+    let home = std::env::var("HOME").unwrap_or_default();
+    q.target = Some(t.strip_prefix("~/").map(|r| PathBuf::from(&home).join(r)).unwrap_or(t.into()));
+    Ok(Some(q))
+}
+
+fn details(ui: &Tui, mut a: Active) {
+    loop {
+        let mut prev: Option<(Instant, u64, u64)> = None;
+        if a.refresh().is_ok() && a.get("state") == "needs login" {
+            if ui.buttons("Log in", "Back").menu("Connection lost", "The connection was lost, and ssh needs your input to log in again. Your files are waiting.", &[("Log in", "")], 0).is_none() {
+                return;
+            }
+            if let Err(e) = ops::reconnect(&a, &Ui(ui)) {
+                ui.msgbox("It did not work", &e);
+            } else {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            continue;
+        }
+        let r = ui.buttons("Unmount", "Back").live("Mounted disk", 1000, || {
+            a.refresh().ok()?;
+            if a.get("state") == "needs login" {
+                return None;
+            }
+            let (tx, rx, now) = (a.num("tx"), a.num("rx"), Instant::now());
+            let rate = |new: u64, old: u64, t: Instant| human((new.saturating_sub(old) as f64 / now.duration_since(t).as_secs_f64().max(0.001)) as u64);
+            let (up, down) = prev.map_or(("0B".into(), "0B".into()), |(t, x, r)| (rate(tx, x, t), rate(rx, r, t)));
+            prev = Some((now, tx, rx));
+            Some(format!(
+                "Disk:      {}\nHere:      {}\nMode:      {}\nState:     {}\nLatency:   {:.1} ms\nReceiving: {down}/s\nSending:   {up}/s\nUnsent:    {}",
+                a.get("source"), a.get("target"), a.get("mode"), a.get("state"), a.num("rtt") as f64 / 1000.0, human(a.num("dirty"))
+            ))
+        });
+        match r {
+            Some(true) => {}
+            Some(false) => return,
+            None if a.refresh().is_ok() => continue,
+            None => return, // unmounted elsewhere
+        }
+        let target = a.get("target").to_string();
+        if store::mounts().iter().any(|s| s.target.display().to_string() == target)
+            && ui.buttons("Stop", "Keep").yesno("Automatic mount", "This disk is mounted whenever you log in. Stop doing that, too?") {
+            let _ = store::forget_mount(&target);
+        }
+        ui.infobox("Please wait", "Saving everything and unmounting...");
+        match ops::unmount(&a, false) {
+            Ok(None) => return,
+            Ok(Some(w)) => return ui.msgbox("Unmounted, but", &w),
+            Err(e) => {
+                let t = format!("{e}\n\nForce it? Programs using the disk will get errors, and unsaved data may be lost.");
+                if ui.buttons("Force", "Back").yesno("Could not unmount", &t) {
+                    match ops::unmount(&a, true) {
+                        Ok(None) => return,
+                        Ok(Some(w)) => return ui.msgbox("Unmounted, but", &w),
+                        Err(e) => ui.msgbox("It did not work", &e),
+                    }
+                }
+            }
+        }
+    }
+}

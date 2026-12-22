@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "goodtui"
+version = "0.1.0"
+description = "raspi-config style terminal dialogs, designed for humans (Python binding of libgoodtui)"
+requires-python = ">=3.8"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+packages = ["goodtui"]
+
+[tool.setuptools.package-data]
+goodtui = ["libgoodtui.so", "libgoodtui.dylib"]

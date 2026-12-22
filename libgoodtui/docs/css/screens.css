@@ -1,0 +1,32 @@
+/* Captured terminal screens (see docs/tools/make_screens.py). */
+.rst-content pre.gt-screen,
+pre.gt-screen {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0 0 24px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: #0000aa;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .3);
+  font-family: "DejaVu Sans Mono", "Menlo", "Consolas", "Liberation Mono", monospace;
+  font-size: 12px;
+  line-height: normal;   /* no gaps between rows of colored cells */
+  white-space: pre;
+}
+
+/* Label code blocks with their language, so Python/C/Rust snippets are easy to tell apart. */
+.rst-content pre { position: relative; }
+.rst-content pre code.language-python::before,
+.rst-content pre code.language-c::before,
+.rst-content pre code.language-rust::before {
+  position: absolute; top: 0; right: 0;
+  padding: 1px 8px;
+  font: 11px/1.6 "Lato", sans-serif;
+  color: #666; background: #e8e8e8;
+  border-bottom-left-radius: 4px;
+}
+.rst-content pre code.language-python::before { content: "Python"; }
+.rst-content pre code.language-c::before      { content: "C"; }
+.rst-content pre code.language-rust::before   { content: "Rust"; }

@@ -1,0 +1,441 @@
+//! The steps behind the commands, shared by the command line and the UI.
+use crate::daemon::{self, Conf};
+use crate::ssh::{helper_path, parse_helper, HelperErr, Ssh, Target};
+use rd_common::sys::*;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// How to talk to the user while something is going on.
+pub trait Ask {
+    fn secret(&self, what: &str, wrong: bool) -> Option<String>;
+    fn step(&self, msg: &str);
+    /// Run something that may ask questions on the terminal itself.
+    fn terminal(&self, f: &mut dyn FnMut() -> Res<()>) -> Res<()>;
+}
+
+pub const CANCELLED: &str = "Cancelled";
+
+fn base() -> Res<PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    let b = match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(d) if Path::new(&d).is_dir() => Path::new(&d).join("remotedisk"),
+        _ => PathBuf::from(format!("/tmp/remotedisk-{uid}")),
+    };
+    let _ = fs::DirBuilder::new().mode(0o700).create(&b);
+    let m = fs::symlink_metadata(&b).ctx(&b.display().to_string())?;
+    if !m.is_dir() || m.uid() != uid || m.permissions().mode() & 0o077 != 0 {
+        return Err(format!("{} is not a private directory of yours", b.display()));
+    }
+    Ok(b)
+}
+
+#[derive(Clone, Debug)]
+pub struct Disk {
+    pub path: String,
+    pub size: u64,
+    pub fstype: String,
+    pub label: String,
+    pub uuid: String,
+    pub model: String,
+    pub ro: bool,
+    /// Where it is mounted on the remote machine ("" if it is not).
+    pub mounted: String,
+    /// Why exclusive mode is impossible ("" if it is possible).
+    pub noexclusive: String,
+}
+
+pub fn human(n: u64) -> String {
+    let mut v = n as f64;
+    for u in ["B", "K", "M", "G", "T"] {
+        if v < 1000.0 {
+            return if v < 10.0 && u != "B" { format!("{v:.1}{u}") } else { format!("{v:.0}{u}") };
+        }
+        v /= 1024.0;
+    }
+    format!("{v:.1}P")
+}
+
+/// A connection that is not (yet) used by a mount. Closed when dropped.
+pub struct Conn {
+    pub ssh: Ssh,
+    /// ssh logged in without asking anything.
+    pub unattended: bool,
+    keep: bool,
+}
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.ssh.remove_helper();
+            self.ssh.close();
+            let _ = fs::remove_dir_all(&self.ssh.dir);
+        }
+    }
+}
+
+pub fn connect(target: Target, ask: &dyn Ask) -> Res<Conn> {
+    let dir = base()?.join(random_hex(3));
+    fs::DirBuilder::new().mode(0o700).create(&dir).ctx("runtime directory")?;
+    let _ = fs::write(dir.join("pid"), std::process::id().to_string());
+    ask.step(&format!("Connecting to {}...", target.host));
+    let mut c = Conn { ssh: Ssh::new(target, dir), unattended: true, keep: false };
+    if c.ssh.open(false).is_err() {
+        // Needs a password, a new host key confirmed, or has a real problem.
+        ask.terminal(&mut || c.ssh.open(true))?;
+        // Accepting a host key is a one-time question.
+        c.unattended = c.ssh.asks_nothing();
+    }
+    c.ssh.install_helper()?;
+    Ok(c)
+}
+
+impl Conn {
+    pub fn disks(&self) -> Res<Vec<Disk>> {
+        let l = self.ssh.helper("list", None)?;
+        Ok(l.iter()
+            .filter_map(|l| l.strip_prefix("RD-DISK "))
+            .map(|l| {
+                let mut m = parse_kv(l);
+                let mut g = |k: &str| m.remove(k).unwrap_or_default();
+                Disk {
+                    path: g("path"), size: g("size").parse().unwrap_or(0), fstype: g("fstype"), label: g("label"), uuid: g("uuid"), model: g("model"),
+                    ro: g("ro") == "1", mounted: g("mounted"), noexclusive: g("noexclusive"),
+                }
+            })
+            .collect())
+    }
+
+    /// Find a disk by device, UUID= or label. A directory is itself.
+    pub fn find(&self, w: &str) -> Res<Result<Disk, String>> {
+        let id = w.strip_prefix("UUID=");
+        let hit = self.disks()?.into_iter().find(|d| match id {
+            Some(u) => d.uuid == u,
+            None => d.path == w || (!w.starts_with('/') && d.label == w),
+        });
+        match hit {
+            Some(d) => Ok(Ok(d)),
+            None if w.starts_with('/') && !w.starts_with("/dev/") => Ok(Err(w.into())),
+            None if id.is_none() && !w.starts_with('/') => Err(format!("There is no disk labelled “{w}” on the remote machine. See: remotedisk list {}", self.ssh.target.host)),
+            None => Err(format!("There is no disk {w} with a file system on the remote machine. See: remotedisk list {}", self.ssh.target.host)),
+        }
+    }
+
+    /// Can this be mounted at login, when nobody is there to answer questions?
+    pub fn can_save(&self, q: &Request) -> Result<(), String> {
+        if q.exclusive {
+            return Err("Exclusive mounts need your sudo password here, so they cannot be mounted automatically".into());
+        }
+        if !self.unattended {
+            return Err("ssh needs your input to log in, so this cannot be mounted automatically. Use a key without a passphrase (-i)".into());
+        }
+        if q.what.as_ref().is_ok_and(|d| d.mounted.is_empty()) && !self.ssh.sudo_free() {
+            return Err("Mounting this disk needs a sudo password on the remote machine, so it cannot be done automatically. Install the server service there first".into());
+        }
+        Ok(())
+    }
+
+    /// Run a helper command as root on the remote machine.
+    fn sudo(&self, args: &str, ask: &dyn Ask) -> Res<Vec<String>> {
+        let what = format!("sudo password on {}", self.ssh.target.host);
+        with_password(&what, ask, self.ssh.sudo_free(), |p| self.ssh.helper(args, Some(p)))
+    }
+}
+
+fn with_password<T>(what: &str, ask: &dyn Ask, free: bool, f: impl Fn(&str) -> Result<T, HelperErr>) -> Res<T> {
+    if free {
+        return f("").map_err(Into::into);
+    }
+    let mut last = String::new();
+    for i in 0..3 {
+        let p = ask.secret(what, i > 0).ok_or(CANCELLED)?;
+        if p.is_empty() {
+            last = "No password given".into();
+            continue;
+        }
+        match f(&p) {
+            Err(HelperErr::Sudo(e)) => last = e,
+            r => return r.map_err(Into::into),
+        }
+    }
+    Err(format!("sudo: {last}"))
+}
+
+pub struct Request {
+    /// A disk, or (shared mode only) any directory.
+    pub what: Result<Disk, String>,
+    pub exclusive: bool,
+    /// Exclusive: unmount it on the remote machine first (and mount it again later).
+    pub unmount: bool,
+    pub ro: bool,
+    pub target: Option<PathBuf>,
+    pub cache_ms: u64,
+    pub grace: u64,
+    pub window: u64,
+    pub dirty: u64,
+}
+impl Request {
+    pub fn new(what: Result<Disk, String>) -> Request {
+        Request { what, exclusive: false, unmount: false, ro: false, target: None, cache_ms: 1000, grace: 24 * 3600, window: 16, dirty: 64 }
+    }
+}
+
+pub fn default_target(host: &str, what: &Result<Disk, String>) -> PathBuf {
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let name = match what {
+        Ok(d) if !d.label.is_empty() => d.label.clone(),
+        Ok(d) => d.path.rsplit('/').next().unwrap_or("disk").into(),
+        Err(p) => p.trim_end_matches('/').rsplit('/').next().unwrap_or("").into(),
+    };
+    let name = if name.is_empty() { host.to_string() } else { format!("{host}-{name}") };
+    let name: String = name.chars().map(|c| if c == '/' || c.is_control() { '_' } else { c }).collect();
+    PathBuf::from(std::env::var_os("HOME").unwrap_or("/".into())).join("remotedisk").join(name)
+}
+
+/// Returns (absolute path, created by us).
+fn prepare_target(t: &Path) -> Res<(PathBuf, bool)> {
+    let t = std::path::absolute(t).ctx("mount point")?;
+    if let Ok(mut d) = fs::read_dir(&t) {
+        let up = t.parent().and_then(|p| fs::metadata(p).ok());
+        if up.is_some_and(|p| fs::metadata(&t).is_ok_and(|m| m.dev() != p.dev())) {
+            return Err(format!("Something is already mounted at {}", t.display()));
+        }
+        if d.next().is_some() {
+            return Err(format!("{} is not empty. Choose an empty or new directory.", t.display()));
+        }
+        return Ok((t, false));
+    }
+    fs::create_dir_all(&t).ctx(&format!("Could not create {}", t.display()))?;
+    Ok((t, true))
+}
+
+pub struct Mounted {
+    pub target: PathBuf,
+    pub note: String,
+}
+
+/// Mount something. On failure everything is undone, on both machines.
+pub fn mount(mut conn: Conn, q: &Request, ask: &dyn Ask) -> Res<Mounted> {
+    if q.exclusive {
+        match &q.what {
+            Err(_) => return Err("Exclusive mode needs a disk, not a directory".into()),
+            Ok(d) if !d.noexclusive.is_empty() => return Err(format!("{} cannot be used exclusively: {}.", d.path, d.noexclusive)),
+            Ok(d) if !d.mounted.is_empty() && !q.unmount => {
+                return Err(format!("{} is mounted at {} on the remote machine. It has to be unmounted there first (--unmount-remote).", d.path, d.mounted))
+            }
+            _ => {}
+        }
+    }
+    let (target, made) = prepare_target(&q.target.clone().unwrap_or_else(|| default_target(&conn.ssh.target.host, &q.what)))?;
+    let undo_target = || {
+        if made {
+            let _ = fs::remove_dir(&target);
+            if let Some(p) = target.parent().filter(|p| p.ends_with("remotedisk")) {
+                let _ = fs::remove_dir(p);
+            }
+        }
+    };
+
+    // 1. Remote side.
+    let session = random_hex(16);
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let sq = |s: &str| crate::ssh::quote(s);
+    let common = format!("--id {session} --local {uid}:{gid} --cache {} --grace {} --ro {}", q.cache_ms, q.grace, q.ro as u8);
+    ask.step("Starting on the remote machine...");
+    let started = match &q.what {
+        Ok(d) if q.exclusive => conn.sudo(&format!("start --kind block --dev {} --unmount {} {common}", sq(&d.path), q.unmount as u8), ask),
+        Ok(d) if d.mounted.is_empty() => conn.sudo(&format!("start --kind device --dev {} --fstype {} {common}", sq(&d.path), sq(&d.fstype)), ask),
+        Ok(d) => conn.ssh.helper(&format!("start --kind path --path {} {common}", sq(&d.mounted)), None).map_err(Into::into),
+        Err(p) => conn.ssh.helper(&format!("start --kind path --path {} {common}", sq(p)), None).map_err(Into::into),
+    };
+    let info = match started {
+        Ok(l) => parse_kv(l.iter().find_map(|l| l.strip_prefix("RD-OK")).unwrap_or("")),
+        Err(e) => {
+            undo_target();
+            return Err(e);
+        }
+    };
+
+    // 2. Local background process.
+    ask.step("Mounting...");
+    let host = conn.ssh.target.host.clone();
+    let source = q.what.as_ref().map(|d| d.path.clone()).unwrap_or_else(|p| p.clone());
+    let mut conf = Conf::new();
+    let mut set = |k: &str, v: String| drop(conf.insert(k.into(), v));
+    set("mode", if q.exclusive { "exclusive" } else { "shared" }.into());
+    set("host", host.clone());
+    set("sshopts", conn.ssh.target.opts.join("\n"));
+    set("helper", conn.ssh.helper_id());
+    set("service", (conn.ssh.service as u8).to_string());
+    set("session", session.clone());
+    set("source", format!("{host}:{source}"));
+    set("target", target.display().to_string());
+    set("made_target", (made as u8).to_string());
+    set("ro", (q.ro as u8).to_string());
+    set("window", q.window.to_string());
+    set("dirty", q.dirty.to_string());
+    let dir = conn.ssh.dir.clone();
+    let daemon = daemon::write_conf(&dir, &conf).and_then(|_| spawn_daemon(&dir));
+    if let Err(e) = daemon {
+        let _ = conn.ssh.helper(&format!("stop --id {session}"), None);
+        // Give it time to put the remote mounts back before we disconnect.
+        std::thread::sleep(Duration::from_millis(500));
+        undo_target();
+        return Err(e);
+    }
+    conn.keep = true; // belongs to the daemon from here on
+    let mut note = String::new();
+
+    // 3. Exclusive: the kernel's block device needs root here, too.
+    if let (true, Ok(d)) = (q.exclusive, &q.what) {
+        let r = local_root(&dir, d, &info, q, &target, (uid, gid), &conn, ask);
+        match r {
+            Ok(n) => note = n,
+            Err(e) => {
+                let _ = daemon::ask(&dir, "abort", Some(Duration::from_secs(60)));
+                return Err(e);
+            }
+        }
+    }
+    Ok(Mounted { target, note })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_root(dir: &Path, d: &Disk, info: &Conf, q: &Request, target: &Path, me: (u32, u32), conn: &Conn, ask: &dyn Ask) -> Res<String> {
+    let arch = Command::new("uname").arg("-m").output().ctx("uname")?;
+    let helper = helper_path(String::from_utf8_lossy(&arch.stdout).trim())?;
+    let ids = conn.ssh.helper("whoami", None)?;
+    let remote = ids.iter().find_map(|l| l.strip_prefix("RD-ID ")).ok_or("no remote user id")?.to_string();
+    let g = |k: &str| info.get(k).cloned().unwrap_or_default();
+    let args: Vec<String> = [
+        ("--sock", dir.join("nbd").display().to_string()), ("--size", g("size")), ("--bs", g("bs")), ("--rota", g("rota")),
+        ("--discard", g("discard")), ("--ro", (q.ro as u8).to_string()), ("--fstype", d.fstype.clone()),
+        ("--target", target.display().to_string()), ("--remote", remote), ("--local", format!("{}:{}", me.0, me.1)),
+    ].into_iter().flat_map(|(k, v)| [k.to_string(), v]).collect();
+    let root = me.0 == 0;
+    let free = root || Command::new("sudo").args(["-n", "true"]).stdin(Stdio::null()).output().is_ok_and(|o| o.status.success());
+    with_password("sudo password on THIS computer", ask, free, |p| {
+        let mut c = if root { Command::new(&helper) } else { Command::new("sudo") };
+        if !root {
+            c.args(if p.is_empty() { &["-n", "--"][..] } else { &["-S", "-p", "", "--"][..] }).arg(&helper);
+        }
+        let mut run = || -> Res<_> {
+            let mut c = c.arg("nbd-run").args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ctx("sudo")?;
+            let _ = c.stdin.take().unwrap().write_all(format!("{p}\n").as_bytes());
+            c.wait_with_output().ctx("sudo")
+        };
+        let o = run().map_err(HelperErr::Msg)?;
+        let l = parse_helper(o.status.code().unwrap_or(255), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr), !root)?;
+        Ok(l.iter().find_map(|l| l.strip_prefix("RD-OK ")).and_then(|l| parse_kv(l).remove("note")).unwrap_or_default())
+    })
+}
+
+fn spawn_daemon(dir: &Path) -> Res<()> {
+    let log = fs::File::create(dir.join("daemon.log")).ctx("log")?;
+    let exe = std::env::current_exe().ctx("own path")?;
+    let mut c = Command::new(exe).arg("__daemon").arg(dir).current_dir("/").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(log).spawn().ctx("daemon")?;
+    fs::write(dir.join("pid"), c.id().to_string()).ctx("pid")?;
+    let mut o = String::new();
+    c.stdout.take().unwrap().read_to_string(&mut o).ctx("daemon")?;
+    if o.starts_with("RD-OK") {
+        return Ok(());
+    }
+    let _ = c.wait();
+    let l = fs::read_to_string(dir.join("daemon.log")).unwrap_or_default();
+    Err(o.strip_prefix("RD-ERR ").map(|s| s.trim().to_string()).unwrap_or(format!("The background process failed: {}", l.trim())))
+}
+
+// ---- existing mounts ----
+
+#[derive(Clone, Debug)]
+pub struct Active {
+    pub id: String,
+    pub dir: PathBuf,
+    pub conf: Conf,
+    pub status: Conf,
+}
+impl Active {
+    pub fn get(&self, k: &str) -> &str {
+        self.conf.get(k).or_else(|| self.status.get(k)).map(|s| s.as_str()).unwrap_or("")
+    }
+    pub fn num(&self, k: &str) -> u64 {
+        self.get(k).parse().unwrap_or(0)
+    }
+    pub fn refresh(&mut self) -> Res<()> {
+        self.status = parse_kv(&daemon::ask(&self.dir, "status", Some(Duration::from_secs(5)))?);
+        Ok(())
+    }
+}
+
+/// All mounts of this user. Cleans up after crashed ones.
+pub fn active() -> Res<Vec<Active>> {
+    let mut v = Vec::new();
+    for e in fs::read_dir(base()?).ctx("runtime directory")?.flatten() {
+        let dir = e.path();
+        let pid = fs::read_to_string(dir.join("pid")).unwrap_or_default();
+        let exe = |p: String| fs::read_link(p).ok().map(|p| p.file_name().unwrap_or_default().to_string_lossy().trim_end_matches(" (deleted)").to_string());
+        let alive = !pid.is_empty() && exe(format!("/proc/{pid}/exe")).is_some() && exe(format!("/proc/{pid}/exe")) == exe("/proc/self/exe".into());
+        let conf = daemon::read_conf(&dir).unwrap_or_default();
+        if !alive {
+            if conf.get("mode").is_some_and(|m| m == "shared") {
+                let _ = Command::new("fusermount3").args(["-uz", "--"]).arg(&conf["target"]).output();
+            }
+            if conf.get("made_target").is_some_and(|m| m == "1") {
+                let _ = fs::remove_dir(&conf["target"]);
+            }
+            let old = Ssh::new(Target { host: conf.get("host").cloned().unwrap_or("none".into()), opts: vec![] }, dir.clone());
+            old.close();
+            let _ = fs::remove_dir_all(&dir);
+            continue;
+        }
+        let mut a = Active { id: e.file_name().to_string_lossy().into(), dir, conf, status: Conf::new() };
+        if !a.conf.is_empty() && a.refresh().is_ok() {
+            v.push(a);
+        }
+    }
+    v.sort_by(|a, b| a.get("target").cmp(b.get("target")));
+    Ok(v)
+}
+
+/// Returns a warning if not everything went well although it is unmounted.
+pub fn unmount(a: &Active, force: bool) -> Res<Option<String>> {
+    let r = daemon::ask(&a.dir, if force { "force" } else { "unmount" }, None)?;
+    match r.as_str() {
+        "ok" => Ok(None),
+        // Still mounted if the daemon is; otherwise only a warning.
+        _ if !a.dir.exists() => Ok(Some(r.trim_start_matches("error: ").to_string())),
+        _ => Err(r.trim_start_matches("error: ").to_string()),
+    }
+}
+
+/// How to remember a mount for the client service.
+pub fn saved(host: Target, q: &Request, target: &Path) -> crate::store::Saved {
+    let what = match &q.what {
+        Ok(d) if !d.uuid.is_empty() => format!("UUID={}", d.uuid), // device names change
+        Ok(d) => d.path.clone(),
+        Err(p) => p.clone(),
+    };
+    crate::store::Saved { host, what, target: target.into(), ro: q.ro, cache_ms: q.cache_ms }
+}
+
+/// Log in again for a mount that cannot do so by itself.
+pub fn reconnect(a: &Active, ask: &dyn Ask) -> Res<()> {
+    let opts = a.get("sshopts").split('\n').filter(|s| !s.is_empty()).map(String::from).collect();
+    let ssh = Ssh::new(Target { host: a.get("host").into(), opts }, a.dir.clone());
+    if ssh.alive(Duration::from_secs(4)) {
+        return Ok(());
+    }
+    ssh.close();
+    ask.terminal(&mut || ssh.open(true))
+}
+
+/// Sessions still running on a remote machine, e.g. after this one crashed.
+pub fn sessions(c: &Conn) -> Res<Vec<(String, String)>> {
+    let l = c.ssh.helper("sessions", None)?;
+    Ok(l.iter().filter_map(|l| l.strip_prefix("RD-SESSION ")).map(parse_kv).map(|mut m| (m.remove("id").unwrap_or_default(), m.remove("desc").unwrap_or_default())).collect())
+}
+pub fn stop_session(c: &Conn, id: &str) -> Res<()> {
+    c.ssh.helper(&format!("stop --id {}", crate::ssh::quote(id)), None).map(|_| ()).map_err(Into::into)
+}

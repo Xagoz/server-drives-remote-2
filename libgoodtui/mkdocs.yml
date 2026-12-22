@@ -1,0 +1,41 @@
+site_name: libgoodtui
+site_description: raspi-config style terminal dialogs for C, Python and Rust
+docs_dir: docs
+site_dir: build/site
+exclude_docs: |
+  tools/
+  requirements.txt
+
+theme:
+  name: readthedocs
+  highlightjs: true
+  hljs_languages: [rust]
+  navigation_depth: 3
+
+extra_css: [css/screens.css]
+
+markdown_extensions:
+  - toc:
+      permalink: true
+  - admonition
+  - tables
+  - attr_list
+  - def_list
+
+nav:
+  - Home: index.md
+  - Installation: install.md
+  - Tutorials:
+      - Python: tutorials/python.md
+      - C: tutorials/c.md
+      - Rust: tutorials/rust.md
+      - Recipes: tutorials/recipes.md
+  - User guide:
+      - Widgets: guide/widgets.md
+      - Keys and behaviour: guide/behaviour.md
+      - Theming: guide/theming.md
+  - API reference:
+      - C: reference/c.md
+      - Python: reference/python.md
+      - Rust: reference/rust.md
+  - FAQ: faq.md
