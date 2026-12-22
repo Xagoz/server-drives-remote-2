@@ -13,9 +13,10 @@ CUNIT=/etc/systemd/user/remotedisk.service
 usage() {
     cat <<'X'
 Usage:
-  install.sh client [--server HOST] [--key FILE]
+  install.sh client [--server HOST]... [--key FILE]
       Install on the computer that uses the disks. Run it as yourself.
-      --server HOST  remember HOST (as remotedisk@HOST) and the key for it
+      --server HOST  save HOST (as remotedisk@HOST) with the key. Give it once
+                     for every server; add more later with: remotedisk add
       --key FILE     private ssh key for that server; created if missing
                      (default: ~/.ssh/remotedisk_ed25519)
 
@@ -43,14 +44,16 @@ while [ $# -gt 0 ]; do
     case $1 in
         --server|--key|--user|--on)
             [ $# -ge 2 ] || die "$1 needs a value"
-            case $1 in --server) server=$2 ;; --key) key=$2 ;; --user) user=$2 ;; --on) on=$2 ;; esac
+            case $1 in --server)
+                case $2 in -*|*[!A-Za-z0-9@._:-]*) die "“$2” is not a host name" ;; esac
+                server="$server $2" ;; --key) key=$2 ;; --user) user=$2 ;; --on) on=$2 ;; esac
             shift 2 ;;
         --uninstall) uninstall=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "unknown option $1" ;;
     esac
 done
-case $server$on in -*) die "that is not a host name" ;; esac
+case $on in -*) die "that is not a host name" ;; esac
 
 # Fill in a unit file and install it.
 unit() {
@@ -187,6 +190,9 @@ install_client() {
     root install -Dm755 "$here/build/remotedisk" "$PREFIX/bin/remotedisk"
     for h in "$here"/build/helper-*; do root install -Dm755 "$h" "$LIB/${h##*/}"; done
     root install -Dm644 "$here/README.md" "$PREFIX/share/doc/remotedisk/README.md"
+    root install -Dm755 "$here/contrib/remotedisk-open" "$LIB/remotedisk-open"
+    unit remotedisk.desktop "$PREFIX/share/applications/remotedisk.desktop"
+    if have update-desktop-database; then root update-desktop-database -q "$PREFIX/share/applications" || true; fi
     have fusermount3 || have fusermount || note "shared mode needs the fuse3 package"
     if have systemctl; then
         unit remotedisk.service "$CUNIT"
@@ -213,12 +219,13 @@ install_client() {
         echo "Created the key $key"
     fi
     [ -n "$server" ] || return 0
-    case $server in *@*) host=$server ;; *) host=$ACCOUNT@$server ;; esac
-    "$PREFIX/bin/remotedisk" add "$host" -i "$key"
-    echo "If the server is not set up yet:"
-    echo "  $here/install.sh server --key $key.pub --on ${server#*@}"
-    echo "Then:"
-    echo "  remotedisk connect $host"
+    for s in $server; do
+        case $s in *@*) host=$s ;; *) host=$ACCOUNT@$s ;; esac
+        "$PREFIX/bin/remotedisk" add "$host" -i "$key"
+    done
+    echo "If a server is not set up yet:"
+    echo "  $here/install.sh server --key $key.pub --on you@SERVER"
+    echo "Then start “Remote Disks” from the applications menu, or: remotedisk"
 }
 
 uninstall_client() {
@@ -226,7 +233,8 @@ uninstall_client() {
     if have remotedisk; then remotedisk unmount --all || die "unmount everything first"; fi
     systemctl --user disable -q --now remotedisk.service 2>/dev/null || true
     root systemctl --global disable -q remotedisk.service 2>/dev/null || true
-    root rm -f "$CUNIT" "$PREFIX/bin/remotedisk"
+    root rm -f "$CUNIT" "$PREFIX/bin/remotedisk" "$PREFIX/share/applications/remotedisk.desktop" "$LIB/remotedisk-open"
+    if have update-desktop-database; then root update-desktop-database -q "$PREFIX/share/applications" 2>/dev/null || true; fi
     systemctl --user daemon-reload 2>/dev/null || true
     [ -e "$SUNIT" ] || root rm -rf "$LIB" "$PREFIX/share/doc/remotedisk"
     echo "remotedisk is removed. Your settings are still in ~/.config/remotedisk"

@@ -170,9 +170,47 @@ class VM:
         self.proc.wait()
 
 
+MIB = 1 << 20
+# What a pair of VMs may come to use, and what the rest of the computer keeps.
+PAIR_MIB, SPARE_MIB = 2 * 1024 + 300, 1536
+
+
+def memory_headroom():
+    """MiB that are free even after every running test VM has grown to its full size."""
+    avail = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1]) // 1024
+    owed = 0
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            if not argv[0].endswith(b"qemu-system-x86_64") or b"-m" not in argv:
+                continue
+            size = int(argv[argv.index(b"-m") + 1])
+            rss = int(next(l for l in open(f"/proc/{pid}/status") if l.startswith("VmRSS")).split()[1]) // 1024
+            owed += max(0, size - rss)
+        except (OSError, ValueError, StopIteration, IndexError):
+            pass  # gone meanwhile
+    return avail - owed
+
+
+def reserve_memory(wait=180):
+    """Wait until a pair of VMs fits, so that tests never push the computer into
+    the out-of-memory killer. Returns the lock to hold until the VMs have booted."""
+    import fcntl
+    lock = open(f"/tmp/remotedisk-vmtest-{os.getuid()}.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)  # one check and boot at a time, across runs
+    end = time.time() + wait
+    while (h := memory_headroom()) < PAIR_MIB + SPARE_MIB:
+        if time.time() > end:
+            lock.close()
+            raise RuntimeError(f"Not enough free memory for two more VMs: {h} MiB would be left, {PAIR_MIB + SPARE_MIB} needed. Use a smaller -j or close something.")
+        time.sleep(2)
+    return lock
+
+
 class Lab:
     def __init__(self, tmp, systemd=False):
         self.tmp = tmp
+        self._mem = reserve_memory()
         seed = f"{tmp}/seed"
         os.makedirs(seed)
         for f in ("guest.sh", "agent.py", "fsx.py", "posix.py"):
@@ -208,8 +246,10 @@ class Lab:
             self.desktop.boot_wait()
             self.laptop.boot_wait()
         except BaseException:
+            self._mem.close()
             self.close()
             raise
+        self._mem.close()  # running VMs are counted from now on
 
     def close(self):
         self.desktop.kill()

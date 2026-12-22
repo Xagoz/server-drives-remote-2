@@ -37,22 +37,91 @@ fn record(t: &Target) -> Rec {
     Rec::from([("host".into(), t.host.clone()), ("opts".into(), t.opts.join("\n"))])
 }
 
-pub fn hosts() -> Vec<Target> {
-    load("hosts").iter().map(target).collect()
+/// A saved computer: how to log in, under a short name of your choice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Server {
+    pub name: String,
+    pub target: Target,
 }
-pub fn remember_host(t: &Target) -> Res<()> {
-    let mut v = load("hosts");
-    v.retain(|r| r["host"] != t.host);
-    v.insert(0, record(t));
-    v.truncate(20);
-    store("hosts", &v)
-}
-/// Fill in the key and port saved for a computer, unless given explicitly.
-pub fn complete(t: Target) -> Target {
-    if !t.opts.is_empty() {
-        return t;
+
+impl Server {
+    /// The key file, if one was chosen.
+    pub fn key(&self) -> Option<&str> {
+        let o = &self.target.opts;
+        o.iter().position(|x| x == "-i").and_then(|i| o.get(i + 1)).map(|s| s.as_str())
     }
-    hosts().into_iter().find(|h| h.host == t.host).unwrap_or(t)
+}
+
+/// `remotedisk@desktop:2222` is called `desktop`.
+fn default_name(host: &str) -> String {
+    host.rsplit('@').next().unwrap_or(host).to_string()
+}
+
+fn check_name(n: &str) -> Res<()> {
+    if n.is_empty() || n.starts_with('-') || n.contains(|c: char| c.is_whitespace() || c == '"' || c == '/') {
+        return Err(format!("“{n}” cannot be a name: use letters, digits, - or _"));
+    }
+    Ok(())
+}
+
+/// Most recently used first.
+pub fn servers() -> Vec<Server> {
+    load("hosts").iter().map(|r| Server { name: r.get("name").cloned().unwrap_or_else(|| default_name(&r["host"])), target: target(r) }).collect()
+}
+
+/// Save a computer, or update it and move it to the top. Without a name,
+/// it keeps the one it has.
+pub fn add_server(name: Option<&str>, t: &Target) -> Res<Server> {
+    if let Some(n) = name {
+        check_name(n)?;
+    }
+    let mut v = servers();
+    let old = v.iter().position(|s| s.target.host == t.host).map(|i| v.remove(i));
+    let chosen = name.is_some();
+    let mut name = name.map(String::from).or(old.map(|s| s.name)).unwrap_or_else(|| default_name(&t.host));
+    if let Some(other) = v.iter().find(|s| s.name == name) {
+        if chosen || name != default_name(&t.host) {
+            return Err(format!("The name “{name}” is already used for {}. Choose another one with --name", other.target.host));
+        }
+        name = t.host.clone(); // two computers called desktop: use the address
+    }
+    let s = Server { name, target: t.clone() };
+    v.insert(0, s.clone());
+    write_servers(&v)?;
+    Ok(s)
+}
+
+fn write_servers(v: &[Server]) -> Res<()> {
+    let recs: Vec<Rec> = v.iter().map(|s| {
+        let mut r = record(&s.target);
+        r.insert("name".into(), s.name.clone());
+        r
+    }).collect();
+    store("hosts", &recs)
+}
+
+/// By name or address.
+pub fn find_server(w: &str) -> Option<Server> {
+    let v = servers();
+    v.iter().find(|s| s.name == w).or_else(|| v.iter().find(|s| s.target.host == w)).cloned()
+}
+
+pub fn remove_server(w: &str) -> Res<Server> {
+    let s = find_server(w).ok_or(format!("No saved computer is called “{w}”. See: remotedisk servers"))?;
+    let mut v = servers();
+    v.retain(|x| x.target.host != s.target.host);
+    write_servers(&v)?;
+    Ok(s)
+}
+
+/// A saved name stands for its address, key and port. Options given on the
+/// command line win.
+pub fn complete(t: Target) -> Target {
+    match find_server(&t.host) {
+        Some(s) if t.opts.is_empty() => s.target,
+        Some(s) => Target { host: s.target.host, opts: t.opts },
+        None => t,
+    }
 }
 
 /// A mount that the client service keeps up.

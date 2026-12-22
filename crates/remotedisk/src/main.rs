@@ -19,7 +19,10 @@ remotedisk - use the disks of another Linux machine over ssh
 
   remotedisk                                  open the menu
   remotedisk connect HOST                     open the menu with the disks of HOST
-  remotedisk add HOST [-i KEYFILE]            remember HOST and the key for it
+  remotedisk add [--name NAME] HOST [-i KEYFILE]
+                                              save a computer, and the key for it
+  remotedisk servers                          the saved computers
+  remotedisk remove NAME                      forget a saved computer
   remotedisk list HOST                        show the disks of HOST
   remotedisk mount [OPTIONS] HOST WHAT [DIR]  mount a disk on this computer
   remotedisk status                           show what is mounted
@@ -29,7 +32,8 @@ remotedisk - use the disks of another Linux machine over ssh
   remotedisk reconnect DIR|ID                 log in again (password logins)
   remotedisk sessions HOST [--stop ID|all]    leftovers on HOST after a crash
 
-HOST is [user@]host[:port] or a name from ~/.ssh/config.
+HOST is [user@]host[:port], the name of a saved computer, or a name from
+~/.ssh/config. A saved computer brings its own key and port.
 WHAT is a device (/dev/sdb1), a label, UUID=..., or a directory on HOST.
 DIR defaults to ~/remotedisk/<host>-<disk>.
 
@@ -127,7 +131,7 @@ impl Args {
                     }
                 }
                 "-p" | "-J" | "-o" => r.ssh.extend([x.clone(), val(&x)?]),
-                "--cache" | "--read-ahead" | "--write-buffer" | "--grace" | "--stop" => r.flags.push((x.clone(), val(&x)?)),
+                "--cache" | "--read-ahead" | "--write-buffer" | "--grace" | "--stop" | "--name" => r.flags.push((x.clone(), val(&x)?)),
                 "--shared" | "--exclusive" | "--unmount-remote" | "--read-only" | "--force" | "--all" | "--save" => r.flags.push((x, String::new())),
                 _ if x.starts_with('-') => return Err(format!("Unknown option {x}. See remotedisk --help")),
                 _ => r.pos.push(x),
@@ -164,8 +168,28 @@ fn run(cmd: &str, a: Args) -> Res<()> {
             ui::run(Some(host()?))
         }
         "add" => {
+            a.only(&["--name"], 1, 1)?;
+            let s = store::add_server(a.get("--name"), &Target::parse(&a.pos[0], a.ssh.clone())?)?;
+            println!("Saved as “{}”. Use it with: remotedisk connect {}", s.name, s.name);
+            Ok(())
+        }
+        "servers" => {
+            a.only(&[], 0, 0)?;
+            let v = store::servers();
+            if v.is_empty() {
+                println!("No computers are saved. Add one with: remotedisk add HOST -i KEYFILE");
+            }
+            table(&v.iter().map(|s| vec![s.name.clone(), s.target.host.clone(), s.key().map_or(String::new(), |k| format!("key {k}"))]).collect::<Vec<_>>());
+            Ok(())
+        }
+        "remove" => {
             a.only(&[], 1, 1)?;
-            store::remember_host(&Target::parse(&a.pos[0], a.ssh.clone())?)
+            let s = store::remove_server(&a.pos[0])?;
+            let n = store::mounts().iter().filter(|m| m.host.host == s.target.host).count();
+            if n > 0 {
+                println!("Note: {n} disk(s) of {} are still mounted automatically. See: remotedisk saved", s.target.host);
+            }
+            Ok(())
         }
         "saved" => {
             a.only(&[], 0, 0)?;

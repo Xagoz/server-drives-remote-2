@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Remote Disks
+GenericName=Disks of other computers
+Comment=Use the disks of another Linux computer over ssh
+Exec=@PREFIX@/lib/remotedisk/remotedisk-open
+Icon=drive-harddisk
+Terminal=false
+Categories=System;FileTools;
+Keywords=ssh;disk;mount;remote;network;drive;
+StartupNotify=false

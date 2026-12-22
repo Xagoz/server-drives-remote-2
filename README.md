@@ -11,17 +11,35 @@ remotedisk status
 remotedisk unmount ~/remotedisk/desktop-DATA
 ```
 
-`remotedisk --help` lists all options. Names from `~/.ssh/config`, keys, agents, passwords, 2FA and jump hosts work, because your own `ssh` makes the connection. To use a certain key, choose it in the menu or give `-i KEYFILE`; it is remembered for that computer.
+`remotedisk --help` lists all options. Names from `~/.ssh/config`, keys, agents, passwords, 2FA and jump hosts work, because your own `ssh` makes the connection.
+
+## Saved computers
+
+Save as many computers as you like, each with its own key and a short name:
+
+```sh
+remotedisk add remotedisk@desktop -i ~/.ssh/remotedisk_ed25519   # called "desktop"
+remotedisk add --name nas admin@192.168.1.5:2222 -i ~/.ssh/nas
+remotedisk servers                      # the list
+remotedisk connect nas                  # a name brings its address, port and key
+remotedisk remove nas
+```
+
+The menu lists them under *Connect*, together with the hosts in `~/.ssh/config`. *New...* adds one (address, key, name) and *Remove...* forgets one. A computer you connect to is saved by itself, under the part of its address after the `@`.
+
+## Desktop entry
+
+*Remote Disks* appears in the applications menu after `install.sh client` or `make install`. It opens the menus in your terminal: the one in `$REMOTEDISK_TERMINAL` or `$TERMINAL` if set, otherwise whatever `xdg-terminal-exec` or your desktop provides, otherwise xterm.
 
 ## Install
 
 Build first (see below). On the computer that uses the disks, as yourself:
 
 ```sh
-./install.sh client --server desktop                  # or: --key ~/.ssh/some_key
+./install.sh client --server desktop --server nas      # or: --key ~/.ssh/some_key
 ```
 
-This installs the program and a service, and creates an ssh key for the server if the file does not exist. That is enough if you can log in to the other computer and type its sudo password now and then.
+This installs the program, a service and the desktop entry. It saves each `--server` (as `remotedisk@HOST`, with the key) and creates the key if the file does not exist. Add servers later with `remotedisk add`; none is required. That is enough if you can log in to the other computer and type its sudo password now and then.
 
 To use **any disk without a password there**, also install the server. It can be done over ssh:
 

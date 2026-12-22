@@ -72,26 +72,57 @@ fn report(ui: &Tui, r: Res<()>) {
 }
 
 fn choose_host(ui: &Tui) -> Res<Option<Target>> {
-    let mut hosts = store::hosts();
-    for h in ssh_hosts() {
-        if !hosts.iter().any(|x| x.host == h) {
-            hosts.push(Target { host: h, opts: vec![] });
+    let mut last = 0;
+    loop {
+        let saved = store::servers();
+        let mut hosts: Vec<(String, Target)> = saved.iter().map(|s| (s.name.clone(), s.target.clone())).collect();
+        for h in ssh_hosts() {
+            if !saved.iter().any(|s| s.target.host == h || s.name == h) {
+                hosts.push((h.clone(), Target { host: h, opts: vec![] }));
+            }
         }
-    }
-    if !hosts.is_empty() {
-        let key = |t: &Target| t.opts.iter().position(|o| o == "-i").and_then(|i| t.opts.get(i + 1)).map_or(String::new(), |k| format!("key {k}"));
-        let mut rows: Vec<(String, String)> = hosts.iter().map(|h| (h.host.clone(), key(h))).collect();
-        rows.push(("Other...".into(), "Enter a new address".into()));
-        let Some(i) = ui.menu("Computer", "Which computer has the disk?", &rows, 0) else { return Ok(None) };
+        if hosts.is_empty() {
+            return new_host(ui);
+        }
+        let mut rows: Vec<(String, String)> = hosts.iter().enumerate().map(|(i, (n, t))| {
+            let mut d = if *n == t.host { String::new() } else { t.host.clone() };
+            match saved.get(i).and_then(|s| s.key()) {
+                Some(k) => d = format!("{d}  key {}", k.rsplit('/').next().unwrap_or(k)),
+                None if i >= saved.len() => d = "from ~/.ssh/config".into(),
+                None => {}
+            }
+            (n.clone(), d.trim().to_string())
+        }).collect();
+        rows.push(("New...".into(), "Add another computer".into()));
+        if !saved.is_empty() {
+            rows.push(("Remove...".into(), "Forget a saved computer".into()));
+        }
+        let Some(i) = ui.menu("Computer", "Which computer has the disk?", &rows, last.min(rows.len() - 1)) else { return Ok(None) };
+        last = i;
         if i < hosts.len() {
-            return Ok(Some(hosts.swap_remove(i)));
+            return Ok(Some(hosts.swap_remove(i).1));
+        }
+        if i == hosts.len() {
+            return new_host(ui);
+        }
+        let names: Vec<(String, String)> = saved.iter().map(|s| (s.name.clone(), s.target.host.clone())).collect();
+        if let Some(j) = ui.menu("Remove", "Which computer should be forgotten?\nIts disks that are mounted now stay mounted.", &names, 0) {
+            store::remove_server(&saved[j].target.host)?;
         }
     }
+}
+
+fn new_host(ui: &Tui) -> Res<Option<Target>> {
     let ask = "Address of the computer that has the disk, as user@host or user@host:port.\nIf it runs the remotedisk server, use remotedisk@host.";
     let Some(host) = ui.input("Computer", ask, "").filter(|s| !s.trim().is_empty()) else { return Ok(None) };
     let mut t = Target::parse(&host, vec![])?;
     let Some(key) = choose_key(ui)? else { return Ok(None) };
     t.opts.extend(key);
+    let def = t.host.rsplit('@').next().unwrap_or(&t.host).to_string();
+    let Some(name) = ui.input("Computer", "A short name for it:", &def) else { return Ok(None) };
+    let name = name.trim();
+    // Saved now, so that it is offered next time even if connecting fails.
+    store::add_server(Some(if name.is_empty() { &def } else { name }), &t)?;
     Ok(Some(t))
 }
 
@@ -124,7 +155,7 @@ fn choose_key(ui: &Tui) -> Res<Option<Vec<String>>> {
 fn browse(ui: &Tui, t: Target) -> Res<()> {
     let ask = Ui(ui);
     let conn = ops::connect(t.clone(), &ask)?;
-    let _ = store::remember_host(&t);
+    let _ = store::add_server(None, &t);
     let Some(q) = choose(ui, &conn, &t.host)? else { return Ok(()) };
     let can_save = conn.can_save(&q).is_ok();
     let m = ops::mount(conn, &q, &ask)?;

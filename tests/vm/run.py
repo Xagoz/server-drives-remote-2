@@ -370,9 +370,9 @@ def forced_unmount_and_lost_session(t):
 class Screen:
     """remotedisk's menus in a tmux on the laptop."""
 
-    def __init__(self, t):
+    def __init__(self, t, cmd="remotedisk"):
         self.t = t
-        t.a("tmux -f /dev/null new-session -d -x 100 -y 30 -s ui 'remotedisk; echo ENDED $?; sleep 100'")
+        t.a(f"tmux -f /dev/null new-session -d -x 100 -y 30 -s ui '{cmd}; echo ENDED $?; sleep 100'")
 
     def show(self):
         return self.t.a("tmux capture-pane -pt ui")
@@ -432,6 +432,8 @@ def menus_exclusive_with_password_login(t):
     s.keys("bob@desktop", "Enter")
     s.see("Which key")
     s.keys("Enter")
+    s.see("short name")
+    s.keys("Enter")
     s.see("continue connecting")
     s.keys("yes", "Enter")
     s.see("bob@desktop's password")
@@ -487,7 +489,7 @@ def installed(t):
     t.L.sh("loginctl enable-linger alice")  # as if she were logged in
     t.until(lambda: t.a("systemctl --user is-active default.target", ok=False).rc == 0, 10, "alice's session")
     out = t.a("cd ~/src; ./install.sh client --server desktop", pty=[("password for alice", "alice-pw\n")])
-    assert "Created the key" in out and "remotedisk connect remotedisk@desktop" in out, out
+    assert "Created the key" in out and "Saved as “desktop”" in out, out
     out = t.a(f"cd ~/src; ./install.sh server --key {KEY}.pub --on desk", pty=[("password for bob", "bob-pw\n")])
     assert "as user bob" in out and "Note" not in out, out
 
@@ -570,6 +572,60 @@ def saved_disks_come_back_by_themselves(t):
 
 
 @test("service2")
+def several_saved_servers(t):
+    installed(t)
+    out = t.a("remotedisk servers")
+    assert "desktop" in out and "remotedisk_ed25519" in out, out
+    assert "“bob@desktop”" in t.a("remotedisk add bob@desktop")  # “desktop” is taken
+    t.fails(t.a, "remotedisk add --name desktop bob@desktop", "already used")
+    t.a("remotedisk add --name bobs bob@desktop")
+    out = t.a("remotedisk servers")
+    assert out.split()[:2] == ["bobs", "bob@desktop"] and "remotedisk@desktop" in out and len(out.splitlines()) == 2, out
+    # A name brings its address and key: the key account only answers to that key.
+    assert "DATA" in t.a("remotedisk list desktop") and "DATA" in t.a("remotedisk list bobs")
+    t.a("remotedisk mount desktop STICK ~/s; remotedisk mount bobs MEDIA ~/m")
+    out = t.a("remotedisk status")
+    assert "remotedisk@desktop" in out and "bob@desktop" in out, out
+    t.a("remotedisk unmount --all")
+    s = Screen(t)
+    s.keys("Enter")
+    for x in ("bobs", "remotedisk@desktop", "desk ", "from ~/.ssh/config", "New...", "Remove..."):
+        s.see(x)
+    s.keys("Down", "Down", "Down", "Down", "Enter")
+    s.see("should be forgotten")
+    s.keys("Enter")
+    s.see("Which computer")
+    assert "bobs" not in s.show()
+    s.keys("Escape")
+    s.see("Nothing is mounted")
+    s.keys("Escape")
+    s.see("ENDED 0")
+    t.a("tmux kill-server")
+    t.fails(t.a, "remotedisk remove bobs", "No saved computer")
+    assert "bob" not in t.a("remotedisk servers")
+
+
+@test("service2")
+def desktop_entry_opens_the_menus(t):
+    installed(t)
+    d = "/usr/local/share/applications/remotedisk.desktop"
+    t.L.sh(f"desktop-file-validate {d}")
+    run = t.a(f"sed -n 's/^Exec=//p' {d}").strip()
+    # A terminal that runs its command in tmux, where the test can see it.
+    t.a("printf '#!/bin/sh\\n[ \"$1\" = -e ] && shift\\nexec \"$@\"\\n' > ~/term; chmod +x ~/term")
+    s = Screen(t, f"env PATH=/usr/bin TERMINAL=$HOME/term {run}")  # finds remotedisk outside the PATH
+    s.see("Nothing is mounted")
+    s.keys("Escape")
+    s.see("ENDED 0")
+    t.a("tmux kill-server")
+    s = Screen(t, f"env TERMINAL=$HOME/term {run} --bogus")
+    s.see("Press Enter to close")  # errors stay readable
+    s.keys("Enter")
+    s.see("ENDED 0")
+    t.a("tmux kill-server")
+
+
+@test("service2")
 def menus_connect_list_select(t):
     installed(t)
     t.a("mv ~/.config/remotedisk/hosts ~/.config/remotedisk/old; mv ~/.ssh/config ~/.ssh/config.old")
@@ -580,6 +636,8 @@ def menus_connect_list_select(t):
     s.keys("remotedisk@desktop", "Enter")
     s.see("Which key")
     s.keys("Down", "Enter")  # default, remotedisk_ed25519, other
+    s.see("short name")
+    s.keys("Enter")
     s.see("/dev/vda")
     s.keys("Enter")
     s.see("Exclusive")
@@ -707,7 +765,7 @@ def run_group(name, tests, keep, stop=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("-j", type=int, default=max(1, min(3, (os.cpu_count() or 2) // 2)), help="VM pairs at the same time (2 GB of memory each)")
+    p.add_argument("-j", type=int, default=max(1, min(3, (os.cpu_count() or 2) // 2)), help="VM pairs at the same time (2.3 GB of memory each; never more than fits)")
     p.add_argument("-k", action="store_true")
     p.add_argument("-x", action="store_true", help="stop a group at its first failure")
     p.add_argument("names", nargs="*")

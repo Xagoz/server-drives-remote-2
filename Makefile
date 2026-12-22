@@ -22,9 +22,12 @@ helper build/helper-$(ARCH): FORCE
 install:
 	install -Dm755 build/remotedisk $(DESTDIR)$(PREFIX)/bin/remotedisk
 	for h in build/helper-*; do install -Dm755 $$h $(DESTDIR)$(PREFIX)/lib/remotedisk/$${h##*/}; done
+	install -Dm755 contrib/remotedisk-open $(DESTDIR)$(PREFIX)/lib/remotedisk/remotedisk-open
+	mkdir -p $(DESTDIR)$(PREFIX)/share/applications
+	sed 's|@PREFIX@|$(PREFIX)|g' contrib/remotedisk.desktop > $(DESTDIR)$(PREFIX)/share/applications/remotedisk.desktop
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/remotedisk
+	rm -f $(DESTDIR)$(PREFIX)/bin/remotedisk $(DESTDIR)$(PREFIX)/share/applications/remotedisk.desktop
 	rm -rf $(DESTDIR)$(PREFIX)/lib/remotedisk
 
 # Fast tests, then the real thing in two virtual machines.

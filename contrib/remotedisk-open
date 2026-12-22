@@ -1,0 +1,35 @@
+#!/bin/sh
+# Opens the remotedisk menus in a terminal window. Used by remotedisk.desktop.
+# Picks: $REMOTEDISK_TERMINAL, xdg-terminal-exec, $TERMINAL, the desktop's
+# own terminal, and finally xterm.
+# The program installed next to us, even if it is not in the PATH.
+rd=$(dirname "$0")/../../bin/remotedisk
+[ -x "$rd" ] || rd=remotedisk
+export RD="$rd"
+cmd='"$RD" "$@" || { echo; printf "Press Enter to close this window. "; read -r _; }'
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+for t in "${REMOTEDISK_TERMINAL:-}" ${TERMINAL:-}; do
+    [ -n "$t" ] && have "${t%% *}" || continue
+    case ${t##*/} in
+        gnome-terminal*|kgx*|ptyxis*|wezterm*|tilix*) exec $t -- sh -c "$cmd" remotedisk "$@" ;;
+        xfce4-terminal*|terminator*) exec $t -x sh -c "$cmd" remotedisk "$@" ;;
+        *) exec $t -e sh -c "$cmd" remotedisk "$@" ;;
+    esac
+done
+if have xdg-terminal-exec; then exec xdg-terminal-exec sh -c "$cmd" remotedisk "$@"; fi
+case ${XDG_CURRENT_DESKTOP:-} in
+    *KDE*) have konsole && exec konsole -e sh -c "$cmd" remotedisk "$@" ;;
+    *XFCE*) have xfce4-terminal && exec xfce4-terminal -x sh -c "$cmd" remotedisk "$@" ;;
+    *GNOME*) for t in kgx ptyxis gnome-terminal; do have $t && exec $t -- sh -c "$cmd" remotedisk "$@"; done ;;
+esac
+for t in foot kitty alacritty konsole x-terminal-emulator urxvt; do
+    have $t && exec $t -e sh -c "$cmd" remotedisk "$@"
+done
+for t in kgx ptyxis gnome-terminal; do have $t && exec $t -- sh -c "$cmd" remotedisk "$@"; done
+if have xterm; then exec xterm -T remotedisk -geometry 100x32 -e sh -c "$cmd" remotedisk "$@"; fi
+msg="remotedisk needs a terminal program, such as xterm. Set TERMINAL to the one you use."
+have notify-send && notify-send remotedisk "$msg"
+echo "$msg" >&2
+exit 1
