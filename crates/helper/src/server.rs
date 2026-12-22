@@ -111,8 +111,14 @@ fn plan(line: &str, u: &User, scan: impl Fn() -> Res<Vec<disks::Disk>>) -> Res<V
                     if kind == "block" && !d["noexclusive"].is_empty() {
                         return Err(format!("{dev} cannot be used exclusively: {}.", d["noexclusive"]));
                     }
+                    let luks = d.get("luks").is_some_and(|l| l == "1");
+                    if kind == "device" && d["fstype"].is_empty() && !luks {
+                        return Err(format!("{dev} has no file system this computer recognizes. It can only be used exclusively."));
+                    }
                     add("dev", dev.to_string());
                     add("fstype", d["fstype"].clone());
+                    // The passphrase follows on stdin, which the helper gets.
+                    add("luks", if d.get("luks").is_some_and(|l| l == "1") { "1" } else { "0" }.into());
                     add("unmount", if given.get("unmount") == Some(&"1") { "1" } else { "0" }.into());
                 }
                 _ => return Err("bad --kind".into()),
@@ -215,7 +221,11 @@ mod tests {
 
     fn disks() -> Res<Vec<disks::Disk>> {
         let d = |p: &str, no: &str| [("path", p), ("fstype", "ext4"), ("noexclusive", no)].map(|(k, v)| (k, v.to_string())).into_iter().collect();
-        Ok(vec![d("/dev/sdb1", ""), d("/dev/sda2", "the system runs from it")])
+        let mut raw: disks::Disk = d("/dev/sdd", "");
+        raw.insert("fstype", String::new());
+        let mut luks: disks::Disk = d("/dev/sdc", "");
+        luks.insert("luks", "1".into());
+        Ok(vec![d("/dev/sdb1", ""), d("/dev/sda2", "the system runs from it"), luks, raw])
     }
     fn go(l: &str) -> Res<Vec<String>> {
         plan(l, &User { uid: 7, gid: 8, groups: "8,9".into() }, disks)
@@ -244,5 +254,10 @@ mod tests {
         assert!(start("block", "/dev/sda2").is_err());
         assert!(start("device", "/etc/shadow").is_err());
         assert!(start("block", "/dev/sdb1").is_ok());
+        let a = start("device", "/dev/sdc").unwrap();
+        assert!(a.windows(2).any(|w| w == ["--luks", "1"]), "{a:?}");
+        assert!(start("device", "/dev/sdb1").unwrap().windows(2).any(|w| w == ["--luks", "0"]));
+        assert!(start("device", "/dev/sdd").is_err_and(|e| e.contains("only be used exclusively")));
+        assert!(start("block", "/dev/sdd").is_ok());
     }
 }

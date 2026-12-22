@@ -50,6 +50,15 @@ remotedisk connect remotedisk@desktop
 
 Run it again with another `--key` to allow another key, and with `--uninstall` to remove everything. Both need systemd.
 
+### Updating
+
+```sh
+./update.sh                     # git pull, build, update what is installed here
+./update.sh --on me@desktop     # and the server on desktop
+```
+
+Keys, settings and saved computers stay. Mounted disks keep working, and use the new version once they are mounted again. `--no-pull` installs the files as they are.
+
 ### The server service
 
 `remotedisk-server.service` starts at boot. It opens no port: clients come in through the normal sshd, as the new account `remotedisk`, which has no password and accepts only the keys you gave. sshd ties those keys to one program that can list disks and use them, but gives no shell and no port forwarding.
@@ -74,9 +83,15 @@ This works for shared mode, with a key that needs no typing: one without a passp
 
 **Shared** runs a small helper on the remote computer as your user there. The remote kernel makes all permission checks, so you can do exactly what your remote user can do. A disk that is not mounted yet gets mounted in a private namespace, which disappears by itself when the helper ends.
 
-**Exclusive** sends disk blocks. The helper holds the device with `O_EXCL`, so the remote kernel rejects mounting or formatting it until you are done. If the disk is mounted there, remotedisk offers to unmount it (`--unmount-remote`) and mounts it again with the same options afterwards. It refuses disks the remote system runs from, swap, and members of RAID, LVM or LUKS.
+**Exclusive** sends disk blocks. The helper holds the device with `O_EXCL`, so the remote kernel rejects mounting or formatting it until you are done. If the disk is mounted there, remotedisk offers to unmount it (`--unmount-remote`) and mounts it again with the same options afterwards. It refuses disks the remote system runs from, swap, members of RAID or LVM, and LUKS volumes that are unlocked there.
+
+A disk whose file system the remote computer does not recognize (or that has none) is listed as `unknown`, and only exclusive mode can use it, until someone mounts it there. This computer then gets the whole disk: if it recognizes the file system, it mounts it as usual; if not, you get the device itself (`/dev/nbdN`, owned by you until you unmount it), for example to run your own tools on it.
 
 In both modes, files of your remote user appear as yours, even if the user IDs differ. Ownership on the disk is not changed. FAT, exFAT and NTFS have no owners, so everything on them is yours.
+
+## Encrypted disks
+
+A LUKS volume that is locked on the remote computer is listed as `LUKS`. Choose it, type its passphrase, and remotedisk unlocks it there for as long as it is mounted, in either mode. Afterwards it is locked again, also if the session ended in a crash. The passphrase goes through ssh to `cryptsetup`, never on a command line. This needs root there (sudo, or the server service) and `cryptsetup`, and cannot be mounted automatically at login. A volume that is already unlocked appears as the disk inside it.
 
 ## When the connection drops
 

@@ -28,6 +28,7 @@ fn token(id: &str) -> Res<[u8; 16]> {
     b.filter(|_| id.len() == 32).and_then(|b| b.try_into().ok()).ok_or("bad session id".into())
 }
 
+#[derive(Clone)]
 pub enum What {
     Path(PathBuf),
     /// Mount this device privately, then serve it.
@@ -45,6 +46,61 @@ pub struct Opts {
     pub cache_ms: u64,
     pub ro: bool,
     pub grace: Duration,
+    /// The passphrase, if the device is a locked LUKS volume.
+    pub luks: Option<Vec<u8>>,
+}
+
+/// Unlock a LUKS volume for this session. Returns the decrypted device and
+/// its file system type.
+///
+/// A small process stays behind, outside our private mount namespace, and
+/// locks the volume again once we are gone, however that happens.
+fn unlock(dev: &Path, id: &str, key: &[u8]) -> Res<(PathBuf, String)> {
+    use std::process::{Command, Stdio};
+    let name = format!("remotedisk-{}", &id[..16.min(id.len())]);
+    let c = Command::new("cryptsetup").args(["open", "--type", "luks", "--key-file=-"]).arg(dev).arg(&name)
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+    let mut c = c.map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "cryptsetup is not installed on the remote machine".into() } else { format!("cryptsetup: {e}") })?;
+    // Exactly the passphrase: a key file from stdin is not cut at a newline.
+    let _ = c.stdin.take().unwrap().write_all(key);
+    let o = c.wait_with_output().ctx("cryptsetup")?;
+    if !o.status.success() {
+        let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        return Err(match o.status.code() {
+            Some(2) => format!("Wrong passphrase for {}", dev.display()),
+            _ => format!("Could not unlock {}: {e}", dev.display()),
+        });
+    }
+    let (r, w) = std::io::pipe().ctx("pipe")?;
+    match cvt(unsafe { libc::fork() }).ctx("fork")? {
+        0 => unsafe {
+            // Hold nothing of the session's, or its client would wait for us.
+            libc::dup2(r.as_raw_fd(), 0);
+            libc::close_range(1, u32::MAX, 0);
+            let mut b = [0u8; 1];
+            while libc::read(0, b.as_mut_ptr().cast(), 1) > 0 {}
+            // The session's mounts go away with its namespace, shortly after.
+            for _ in 0..150 {
+                let s = Command::new("cryptsetup").args(["close", &name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                if s.is_ok_and(|s| s.success()) || !Path::new("/dev/mapper").join(&name).exists() {
+                    libc::_exit(0);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            libc::_exit(1)
+        },
+        _ => {
+            drop(r);
+            std::mem::forget(w); // closed when this process ends
+        }
+    }
+    let mapped = Path::new("/dev/mapper").join(&name);
+    let o = Command::new("blkid").args(["-p", "-o", "value", "-s", "TYPE"]).arg(&mapped).output().ctx("blkid")?;
+    let fstype = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    match fstype.as_str() {
+        t if t.ends_with("_member") => Err(format!("{} contains {t}, not a file system; that is not supported", dev.display())),
+        _ => Ok((mapped, fstype)),
+    }
 }
 
 /// Fork `f` into the background. It reports success through the callback it
@@ -137,7 +193,25 @@ pub fn start(o: Opts) -> Res<String> {
         let limit = raise_nofile();
         let mut info = String::new();
         let mut restore = Vec::new();
-        let serve = match &o.what {
+        // A locked LUKS volume: from here on, use what is inside.
+        let mut what = o.what.clone();
+        if let Some(key) = &o.luks {
+            match &mut what {
+                What::Block { dev, .. } => {
+                    let (d, t) = unlock(dev, &o.id, key)?;
+                    *dev = d;
+                    info = format!("fstype=\"{}\" ", quote_kv(&t));
+                }
+                What::Device { dev, fstype } => {
+                    (*dev, *fstype) = unlock(dev, &o.id, key)?;
+                    if fstype.is_empty() {
+                        return Err("It is unlocked, but there is no file system in it that the remote machine recognizes. It can only be used exclusively.".into());
+                    }
+                }
+                What::Path(_) => return Err("not an encrypted device".into()),
+            }
+        }
+        let serve = match &what {
             What::Block { dev, unmount } => {
                 let meta = fs::metadata(dev).ctx(&dev.display().to_string())?;
                 if !meta.file_type().is_block_device() {
@@ -165,7 +239,7 @@ pub fn start(o: Opts) -> Res<String> {
                     [format!("{sys}/queue/{n}"), format!("{sys}/../queue/{n}")].iter().find_map(|p| fs::read_to_string(p).ok()).unwrap_or_default().trim().to_string()
                 };
                 let discard = q("discard_max_bytes").parse().unwrap_or(0u64) > 0;
-                info = format!("size=\"{size}\" bs=\"{bs}\" rota=\"{}\" discard=\"{}\"", q("rotational"), discard as u8);
+                info += &format!("size=\"{size}\" bs=\"{bs}\" rota=\"{}\" discard=\"{}\"", q("rotational"), discard as u8);
                 Serve::Block(Block::new(f, o.ro))
             }
             w => {

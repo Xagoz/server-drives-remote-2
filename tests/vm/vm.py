@@ -215,7 +215,7 @@ class Lab:
         os.makedirs(seed)
         for f in ("guest.sh", "agent.py", "fsx.py", "posix.py"):
             shutil.copy(f"{HERE}/{f}", seed)
-        for f in ("install.sh", "README.md"):
+        for f in ("install.sh", "update.sh", "README.md"):
             shutil.copy(f"{ROOT}/{f}", seed)
         shutil.copytree(f"{ROOT}/contrib", f"{seed}/contrib")
         for k in ("host", "user"):

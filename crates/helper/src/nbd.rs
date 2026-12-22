@@ -2,6 +2,7 @@
 //! creates /dev/nbdN on top of a unix socket served by the unprivileged
 //! remotedisk process, mounts it, and undoes both when asked.
 use rd_common::sys::*;
+use std::os::unix::fs::MetadataExt;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -173,16 +174,41 @@ pub fn run(o: Opts) -> Res<String> {
         set_queue(&name, "scheduler", "none");
 
         let path = PathBuf::from(format!("/dev/{name}"));
-        let mounted = disks::mount_dev(&path, &o.target, &o.fstype, o.local.0, o.local.1, o.ro);
         let mut note = String::new();
-        if let Err(e) = mounted {
+        // The remote computer did not know the file system; maybe we do.
+        let mut fstype = o.fstype.clone();
+        if fstype.is_empty() {
+            let b = std::process::Command::new("blkid").args(["-p", "-o", "value", "-s", "TYPE"]).arg(&path).output();
+            fstype = b.map(|b| String::from_utf8_lossy(&b.stdout).trim().to_string()).unwrap_or_default();
+            if fstype.ends_with("_member") || fstype == "crypto_LUKS" || fstype == "swap" {
+                fstype.clear(); // not something to mount
+            }
+        }
+        // Not even here: the device itself is what the user gets.
+        let raw = fstype.is_empty();
+        let pc = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let was = std::fs::metadata(&path).map(|m| (m.uid(), m.gid())).unwrap_or((0, 0));
+        if raw {
+            if let Err(e) = cvt(unsafe { libc::chown(pc.as_ptr(), o.local.0, o.local.1) }).ctx("chown") {
+                let _ = ctl(&dev, DISCONNECT, 0);
+                let _ = nbd.join();
+                return Err(e);
+            }
+            note = format!("No file system was recognized, so nothing is mounted at {}. The disk is {}, which is yours until you unmount it.", o.target.display(), path.display());
+        } else if let Err(e) = disks::mount_dev(&path, &o.target, &fstype, o.local.0, o.local.1, o.ro) {
             let _ = ctl(&dev, DISCONNECT, 0);
             let _ = nbd.join();
             return Err(e);
         }
-        if o.remote != o.local && disks::owner_opts(&o.fstype, 0, 0).is_none() {
+        // The next user of this device must not inherit our access.
+        let give_back = || unsafe {
+            if raw {
+                libc::chown(pc.as_ptr(), was.0, was.1);
+            }
+        };
+        if !raw && o.remote != o.local && disks::owner_opts(&fstype, 0, 0).is_none() {
             if let Err(e) = idmap(&o.target, &o) {
-                note = format!("Files keep their numeric owners: this kernel cannot map them for {} ({e})", o.fstype);
+                note = format!("Files keep their numeric owners: this kernel cannot map them for {fstype} ({e})");
             }
         }
         ready(&format!("dev=\"{name}\" note=\"{}\"", quote_kv(&note)));
@@ -198,13 +224,13 @@ pub fn run(o: Opts) -> Res<String> {
                 Ok(_) => {}
                 // Every now and then, see if someone unmounted it by hand.
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if !disks::mounts_of(&path).is_empty() {
+                    if raw || !disks::mounts_of(&path).is_empty() {
                         continue;
                     }
                 }
                 Err(_) => break,
             }
-            let r = cvt(unsafe { libc::umount2(t.as_ptr(), libc::UMOUNT_NOFOLLOW) });
+            let r = if raw { Ok(0) } else { cvt(unsafe { libc::umount2(t.as_ptr(), libc::UMOUNT_NOFOLLOW) }) };
             // EINVAL: someone already unmounted it by hand.
             if let Some(e) = r.err().filter(|e| e.raw_os_error() != Some(libc::EINVAL)) {
                 let users = disks::users_of(&[o.target.display().to_string()]);
@@ -212,12 +238,14 @@ pub fn run(o: Opts) -> Res<String> {
                 continue;
             }
             let ok = o.ro || dev.sync_all().is_ok();
+            give_back();
             let _ = ctl(&dev, DISCONNECT, 0);
             let _ = nbd.join();
             let _ = writeln!(&control, "{}", if ok { "ok" } else { "ok-unsynced" });
             return Ok(());
         }
         // The unprivileged side is gone, so the device is dead. Clean up.
+        give_back();
         let _ = ctl(&dev, DISCONNECT, 0);
         unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
         let _ = nbd.join();

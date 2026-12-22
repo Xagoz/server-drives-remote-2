@@ -56,7 +56,7 @@ if [ -n "$systemd" ]; then
   echo 'session optional pam_systemd.so' >> /etc/pam.d/sshd
   printf 'account required pam_unix.so\nsession required pam_unix.so\nsession optional pam_systemd.so\n' > /etc/pam.d/systemd-user
   mkdir -p /etc/systemd/system/multi-user.target.wants /home/$me/src
-  cp -r /seed/install.sh /seed/README.md /seed/contrib /home/$me/src/; chmod +x /home/$me/src/install.sh; ln -s /opt/remotedisk /home/$me/src/build; chown -R $me:$me /home/$me/src
+  cp -r /seed/install.sh /seed/update.sh /seed/README.md /seed/contrib /home/$me/src/; chmod +x /home/$me/src/install.sh /home/$me/src/update.sh; ln -s /opt/remotedisk /home/$me/src/build; chown -R $me:$me /home/$me/src
   u=/etc/systemd/system
   printf '[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/bash /init late\n' > $u/vmsetup.service
   printf '[Unit]\nAfter=vmsetup.service\n[Service]\nExecStart=%s -D\nKillMode=process\n' "$(command -v sshd)" > $u/sshd.service

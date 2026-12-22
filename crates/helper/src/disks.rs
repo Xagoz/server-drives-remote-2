@@ -69,7 +69,7 @@ pub type Disk = std::collections::BTreeMap<&'static str, String>;
 
 pub fn scan() -> Res<Vec<Disk>> {
     let mut found = Vec::new();
-    let mut cols = "NAME,KNAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,MODEL,RO,RM,PKNAME,LOG-SEC,ROTA".to_string();
+    let mut cols = "NAME,KNAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,MODEL,RO,RM,PKNAME,LOG-SEC,ROTA,PTTYPE".to_string();
     let run = |c: &str| Command::new("lsblk").args(["-b", "-P", "-o", c]).env("LC_ALL", "C").output();
     let mut o = run(&cols).ctx("lsblk")?;
     if !o.status.success() {
@@ -91,11 +91,25 @@ pub fn scan() -> Res<Vec<Disk>> {
         }
         let holders = fs::read_dir(format!("/sys/class/block/{}/holders", g("KNAME"))).map(|d| d.count()).unwrap_or(0);
         let ms: Vec<Mount> = mounts_of(Path::new(&path));
-        // Containers (LUKS, LVM, RAID) and swap cannot be mounted themselves;
-        // what is inside them has its own row.
+        // Containers (LVM, RAID) and swap cannot be mounted themselves; what
+        // is inside them has its own row. So has an unlocked LUKS volume, but
+        // a locked one is offered: we unlock it for the session.
         let kind = g("FSTYPE");
-        if ms.is_empty() && (kind.is_empty() || kind == "swap" || kind == "crypto_LUKS" || kind.ends_with("_member")) {
+        let luks = kind == "crypto_LUKS";
+        if ms.is_empty() && (kind == "swap" || kind.ends_with("_member") || luks && holders > 0) {
             continue;
+        }
+        // No file system we know: offered as a whole device (exclusive mode),
+        // unless it is really something else. A disk with partitions has
+        // them as rows; an empty drive or a RAM disk has nothing to offer.
+        if ms.is_empty() && kind.is_empty() {
+            let k = g("KNAME");
+            let parts = rows.iter().any(|c| c.get("PKNAME").is_some_and(|p| p == k));
+            let special = k.starts_with("zram") || k.starts_with("ram") || k.contains("boot") && k.starts_with("mmcblk") || k.ends_with("rpmb");
+            // (lsblk shows a partition's table type on the partition, too.)
+            if parts || g("TYPE") != "part" && !g("PTTYPE").is_empty() || g("SIZE") == "0" || g("TYPE") == "rom" || holders > 0 || special {
+                continue;
+            }
         }
         let parent = rows.iter().find(|p| p.get("KNAME") == r.get("PKNAME"));
         let model = if g("MODEL").is_empty() { parent.and_then(|p| p.get("MODEL")).cloned().unwrap_or_default() } else { g("MODEL").into() };
@@ -122,6 +136,7 @@ pub fn scan() -> Res<Vec<Disk>> {
             ("rota", g("ROTA")),
             ("mounted", best.map(|m| m.target.as_str()).unwrap_or("")),
             ("noexclusive", why),
+            ("luks", if luks { "1" } else { "" }),
         ];
         found.push(kv.into_iter().map(|(k, v)| (k, v.to_string())).collect());
     }

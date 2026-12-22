@@ -245,8 +245,12 @@ impl Ssh {
     /// Run the helper. `sudo`: None = as the login user, Some(password) = as
     /// root ("" if sudo does not need one). Returns its `RD-` lines.
     pub fn helper(&self, args: &str, sudo: Option<&str>) -> Result<Vec<String>, HelperErr> {
+        self.helper_with(args, sudo, "")
+    }
+    /// `extra`: more input for the helper, after the sudo password if any.
+    pub fn helper_with(&self, args: &str, sudo: Option<&str>, extra: &str) -> Result<Vec<String>, HelperErr> {
         if self.service {
-            let (code, out, err) = self.run(&format!("remotedisk {args}"), b"").map_err(HelperErr::Msg)?;
+            let (code, out, err) = self.run(&format!("remotedisk {args}"), extra.as_bytes()).map_err(HelperErr::Msg)?;
             return parse_helper(code, &out, &err, false);
         }
         let who = "ids=\"--owner $(id -u):$(id -g) --groups $(id -G | tr ' ' ',')\"";
@@ -257,7 +261,7 @@ impl Ssh {
         };
         let ids = if args.starts_with("start") { "$ids" } else { "" };
         let sh = format!("{}; {who}; {run} \"$f\" {args} {ids}", self.helper_var());
-        let input = sudo.filter(|p| !p.is_empty()).map(|p| format!("{p}\n")).unwrap_or_default();
+        let input = sudo.filter(|p| !p.is_empty()).map(|p| format!("{p}\n")).unwrap_or_default() + extra;
         let (code, out, err) = self.run(&sh, input.as_bytes()).map_err(HelperErr::Msg)?;
         parse_helper(code, &out, &err, sudo.is_some())
     }

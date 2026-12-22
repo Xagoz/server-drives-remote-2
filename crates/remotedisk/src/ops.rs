@@ -46,6 +46,16 @@ pub struct Disk {
     pub mounted: String,
     /// Why exclusive mode is impossible ("" if it is possible).
     pub noexclusive: String,
+    /// A locked LUKS volume: it is unlocked for the session.
+    pub luks: bool,
+}
+
+impl Disk {
+    /// No file system the remote computer knows, and not mounted there: only
+    /// exclusive mode can use it.
+    pub fn raw(&self) -> bool {
+        self.fstype.is_empty() && self.mounted.is_empty() && !self.luks
+    }
 }
 
 pub fn human(n: u64) -> String {
@@ -102,7 +112,7 @@ impl Conn {
                 let mut g = |k: &str| m.remove(k).unwrap_or_default();
                 Disk {
                     path: g("path"), size: g("size").parse().unwrap_or(0), fstype: g("fstype"), label: g("label"), uuid: g("uuid"), model: g("model"),
-                    ro: g("ro") == "1", mounted: g("mounted"), noexclusive: g("noexclusive"),
+                    ro: g("ro") == "1", mounted: g("mounted"), noexclusive: g("noexclusive"), luks: g("luks") == "1",
                 }
             })
             .collect())
@@ -128,6 +138,9 @@ impl Conn {
         if q.exclusive {
             return Err("Exclusive mounts need your sudo password here, so they cannot be mounted automatically".into());
         }
+        if q.what.as_ref().is_ok_and(|d| d.luks) {
+            return Err("Encrypted disks need their passphrase, so they cannot be mounted automatically".into());
+        }
         if !self.unattended {
             return Err("ssh needs your input to log in, so this cannot be mounted automatically. Use a key without a passphrase (-i)".into());
         }
@@ -139,8 +152,34 @@ impl Conn {
 
     /// Run a helper command as root on the remote machine.
     fn sudo(&self, args: &str, ask: &dyn Ask) -> Res<Vec<String>> {
-        let what = format!("sudo password on {}", self.ssh.target.host);
-        with_password(&what, ask, self.ssh.sudo_free(), |p| self.ssh.helper(args, Some(p)))
+        self.sudo_luks(args, ask, None)
+    }
+
+    /// The same, and send the passphrase of the LUKS volume `luks`.
+    fn sudo_luks(&self, args: &str, ask: &dyn Ask, luks: Option<&str>) -> Res<Vec<String>> {
+        let host = &self.ssh.target.host;
+        let what = format!("sudo password on {host}");
+        // Kept when only the sudo password was wrong.
+        let key: std::cell::RefCell<Option<String>> = Default::default();
+        with_password(&what, ask, self.ssh.sudo_free(), |p| {
+            let Some(dev) = luks else { return self.ssh.helper(args, Some(p)) };
+            for i in 0.. {
+                let k = match key.take() {
+                    Some(k) => k,
+                    None => ask.secret(&format!("passphrase of {dev} on {host}"), i > 0).ok_or(HelperErr::Msg(CANCELLED.into()))?,
+                };
+                let hex: String = k.bytes().map(|b| format!("{b:02x}")).collect();
+                match self.ssh.helper_with(args, Some(p), &format!("RD-KEY {hex}\n")) {
+                    Err(HelperErr::Msg(m)) if m.starts_with("Wrong passphrase") && i < 2 => {}
+                    Err(HelperErr::Sudo(e)) => {
+                        key.replace(Some(k));
+                        return Err(HelperErr::Sudo(e));
+                    }
+                    r => return r,
+                }
+            }
+            unreachable!()
+        })
     }
 }
 
@@ -218,6 +257,10 @@ pub struct Mounted {
 
 /// Mount something. On failure everything is undone, on both machines.
 pub fn mount(mut conn: Conn, q: &Request, ask: &dyn Ask) -> Res<Mounted> {
+    if let Ok(d) = q.what.as_ref().map_err(|_| ()).and_then(|d| if d.raw() && !q.exclusive { Ok(d) } else { Err(()) }) {
+        let h = &conn.ssh.target.host;
+        return Err(format!("{} has no file system that {h} recognizes, so it can only be used exclusively (--exclusive). Or mount it on {h} first.", d.path));
+    }
     if q.exclusive {
         match &q.what {
             Err(_) => return Err("Exclusive mode needs a disk, not a directory".into()),
@@ -245,6 +288,10 @@ pub fn mount(mut conn: Conn, q: &Request, ask: &dyn Ask) -> Res<Mounted> {
     let common = format!("--id {session} --local {uid}:{gid} --cache {} --grace {} --ro {}", q.cache_ms, q.grace, q.ro as u8);
     ask.step("Starting on the remote machine...");
     let started = match &q.what {
+        Ok(d) if d.luks => {
+            let kind = if q.exclusive { "block" } else { "device" };
+            conn.sudo_luks(&format!("start --kind {kind} --dev {} --fstype crypto_LUKS --unmount 0 --luks 1 {common}", sq(&d.path)), ask, Some(&d.path))
+        }
         Ok(d) if q.exclusive => conn.sudo(&format!("start --kind block --dev {} --unmount {} {common}", sq(&d.path), q.unmount as u8), ask),
         Ok(d) if d.mounted.is_empty() => conn.sudo(&format!("start --kind device --dev {} --fstype {} {common}", sq(&d.path), sq(&d.fstype)), ask),
         Ok(d) => conn.ssh.helper(&format!("start --kind path --path {} {common}", sq(&d.mounted)), None).map_err(Into::into),
@@ -311,7 +358,7 @@ fn local_root(dir: &Path, d: &Disk, info: &Conf, q: &Request, target: &Path, me:
     let g = |k: &str| info.get(k).cloned().unwrap_or_default();
     let args: Vec<String> = [
         ("--sock", dir.join("nbd").display().to_string()), ("--size", g("size")), ("--bs", g("bs")), ("--rota", g("rota")),
-        ("--discard", g("discard")), ("--ro", (q.ro as u8).to_string()), ("--fstype", d.fstype.clone()),
+        ("--discard", g("discard")), ("--ro", (q.ro as u8).to_string()), ("--fstype", info.get("fstype").cloned().unwrap_or(d.fstype.clone())),
         ("--target", target.display().to_string()), ("--remote", remote), ("--local", format!("{}:{}", me.0, me.1)),
     ].into_iter().flat_map(|(k, v)| [k.to_string(), v]).collect();
     let root = me.0 == 0;

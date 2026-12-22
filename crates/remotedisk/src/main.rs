@@ -213,7 +213,8 @@ fn run(cmd: &str, a: Args) -> Res<()> {
             a.only(&[], 1, 1)?;
             let mut rows = vec![["DEVICE", "SIZE", "TYPE", "LABEL", "MODEL", "MOUNTED ON REMOTE"].map(String::from).to_vec()];
             for d in ops::connect(host()?, ask)?.disks()? {
-                rows.push(vec![d.path, ops::human(d.size), d.fstype, d.label, d.model, if d.mounted.is_empty() { "-".into() } else { d.mounted }]);
+                let kind = if d.luks { "LUKS".into() } else if d.raw() { "unknown".into() } else { d.fstype.clone() };
+                rows.push(vec![d.path, ops::human(d.size), kind, d.label, d.model, if d.mounted.is_empty() { "-".into() } else { d.mounted }]);
             }
             table(&rows);
             Ok(())

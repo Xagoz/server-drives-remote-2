@@ -3,7 +3,7 @@
 
   run.py [-j N] [-k] [-x] [GROUP or TEST ...]     -k keeps the logs
 """
-import argparse, os, shlex, shutil, sys, tempfile, threading, time, traceback
+import argparse, os, re, shlex, shutil, sys, tempfile, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -365,6 +365,140 @@ def forced_unmount_and_lost_session(t):
     t.a("remotedisk sessions desk --stop all")
 
 
+# ------------------------------------------------------------------ encrypted
+
+LUKS_PW = "open sesame ü"
+
+
+def luks_disk(t):
+    """A locked LUKS volume on the desktop, holding a file of bob's. Returns its device."""
+    return t.D.sh(f"""modprobe -a loop dm_crypt; truncate -s 64M /root/luks.img; d=$(losetup -f --show /root/luks.img)
+k() {{ printf %s '{LUKS_PW}'; }}
+k | cryptsetup luksFormat -q --type luks2 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file=- $d
+k | cryptsetup open --key-file=- $d setup; mkfs.ext4 -q -L SECRET /dev/mapper/setup
+mount /dev/mapper/setup /mnt; echo hidden > /mnt/f; chown bob:bob /mnt /mnt/f; umount /mnt
+cryptsetup close setup; udevadm settle; echo $d""", timeout=60).split()[-1]
+
+
+def luks_locked_again(t, dev, new=None):
+    """The volume is locked, and keeps what was written."""
+    t.until(lambda: t.D.sh("ls /dev/mapper").split() == ["control"], 10, "the volume to be locked again")
+    if new is not None:
+        k = f"printf %s '{LUKS_PW}' | cryptsetup open --key-file=- {dev} check"
+        assert t.D.sh(f"{k}; mount -o ro /dev/mapper/check /mnt; cat /mnt/g; umount /mnt; cryptsetup close check") == new
+    t.D.sh(f"losetup -d {dev}; rm /root/luks.img")
+
+
+@test("luks")
+def encrypted_disk_shared(t):
+    dev = luks_disk(t)
+    out = t.a("remotedisk list desk")
+    assert dev in out and "LUKS" in out, out
+    pw = ("passphrase of", LUKS_PW + "\n")
+    t.a(f"remotedisk mount desk {dev} ~/s", pty=[SUDO_BOB, ("passphrase of", "nope\n"), pw])
+    assert t.a("cat ~/s/f; stat -c %u ~/s/f") == "hidden\n1000\n"
+    t.a("echo new > ~/s/g")
+    assert "mapper" not in t.D.sh("cat /proc/mounts")  # private to the session
+    t.a("remotedisk unmount ~/s")
+    luks_locked_again(t, dev, "new\n")
+
+
+@test("luks")
+def encrypted_disk_exclusive(t):
+    dev = luks_disk(t)
+    t.a(f"remotedisk mount --exclusive desk {dev} ~/e", pty=[SUDO_BOB, ("passphrase of", LUKS_PW + "\n"), SUDO_ALICE])
+    assert t.a("cat ~/e/f; stat -c %u ~/e/f") == "hidden\n1000\n"
+    t.a("echo new > ~/e/g; remotedisk unmount ~/e")
+    luks_locked_again(t, dev, "new\n")
+
+
+@test("luks")
+def encrypted_disk_locked_after_a_crash(t):
+    dev = luks_disk(t)
+    t.fails(t.a, f"remotedisk mount desk {dev} ~/s", "Wrong passphrase", pty=[SUDO_BOB] + [("passphrase of", "nope\n")] * 3)
+    assert t.D.sh("ls /dev/mapper").split() == ["control"]
+    t.a(f"remotedisk mount desk {dev} ~/s", pty=[SUDO_BOB, ("passphrase of", LUKS_PW + "\n")])
+    # Kill the session itself: the one in its own mount namespace.
+    t.D.sh("me=$(readlink /proc/1/ns/mnt); for p in $(pgrep -f 'helper-[0-9a-f]'); do ns=$(readlink /proc/$p/ns/mnt) || continue; [ \"$ns\" = \"$me\" ] || kill -9 $p; done; true")
+    t.until(lambda: "lost" in t.state(), 20, "the loss to be noticed")
+    r = t.a("remotedisk unmount ~/s", ok=False)
+    assert "is unmounted, but" in r.out, r
+    t.fails(t.a, f"remotedisk mount --save desk {dev}", "cannot be mounted automatically")
+    luks_locked_again(t, dev)
+
+
+# ------------------------------------------------------- no known file system
+
+
+def loop_disk(t, setup=""):
+    """A 64 MB loop device on the desktop; `setup` runs with $d set to it."""
+    return t.D.sh(f"modprobe loop; truncate -s 64M /root/raw.img; d=$(losetup -f --show /root/raw.img); {setup}\nudevadm settle; echo $d", timeout=60).split()[-1]
+
+
+def nbd_of(note):
+    return re.search(r"/dev/nbd\d+", note).group(0)
+
+
+@test("raw")
+def unknown_disk_only_exclusively(t):
+    dev = loop_disk(t)
+    part = t.D.sh("truncate -s 64M /root/parts.img; p=$(losetup -fP --show /root/parts.img); echo 'type=83' | sfdisk -q $p; udevadm settle; echo $p").strip()
+    out = t.a("remotedisk list desk")
+    row = next(l for l in out.splitlines() if l.startswith(dev + " "))
+    assert "unknown" in row, out
+    assert f"{part}p1 " in out and f"{part} " not in out, out  # the partition, not the disk
+    t.fails(t.a, f"remotedisk mount desk {dev} ~/r", "only be used exclusively")
+    out = t.a(f"remotedisk mount --exclusive desk {dev} ~/r", pty=[SUDO_BOB, SUDO_ALICE])
+    assert "No file system was recognized" in out, out
+    nbd = nbd_of(out)
+    # Hers, without sudo, until she unmounts it.
+    assert t.a(f"stat -c %U {nbd}; printf hello | dd of={nbd} conv=notrunc status=none; head -c 5 {nbd}") == "alice\nhello"
+    assert "exclusive" in t.state()
+    t.a("remotedisk unmount ~/r")
+    assert t.L.sh(f"stat -c %U {nbd}").strip() == "root"
+    assert t.D.sh(f"head -c 5 {dev}") == "hello"
+    t.D.sh(f"losetup -d {dev} {part}; rm /root/raw.img /root/parts.img")
+
+
+@test("raw")
+def menus_offer_only_exclusive(t):
+    dev = loop_disk(t)
+    s = Screen(t)
+    s.keys("Enter")
+    s.see("Which computer")
+    s.keys("Enter")  # desk, from ~/.ssh/config
+    s.see(dev)
+    s.see("no known file system")
+    s.keys("Enter")  # the loop device comes first
+    s.see("Exclusive only")
+    s.keys("Enter")
+    s.see("Where should it appear")
+    s.keys("Enter")
+    s.see("sudo password on desk")
+    s.keys("bob-pw", "Enter")
+    s.see("THIS computer")
+    s.keys("alice-pw", "Enter")
+    s.see("No file system was recognized")
+    s.keys("Enter")
+    s.see("(exclusive, connected)")
+    t.a("tmux kill-server; remotedisk unmount --all")
+    t.D.sh(f"losetup -d {dev}; rm /root/raw.img")
+
+
+@test("raw")
+def this_computer_may_know_more(t):
+    # The remote user's lsblk relies on udev to know the file system. Without
+    # that, it cannot read the device itself and sees nothing.
+    dev = loop_disk(t, "mkfs.ext4 -q $d; mount $d /mnt; echo inside > /mnt/f; chown bob:bob /mnt/f; umount /mnt")
+    t.D.sh(f"udevadm settle; rm /run/udev/data/b$(lsblk -dno MAJ:MIN {dev} | tr -d ' ')")
+    assert "unknown" in next(l for l in t.a("remotedisk list desk").splitlines() if l.startswith(dev + " "))
+    out = t.a(f"remotedisk mount --exclusive desk {dev} ~/r", pty=[SUDO_BOB, SUDO_ALICE])
+    assert "No file system" not in out, out
+    assert t.a("cat ~/r/f; stat -c %U ~/r/f") == "inside\nalice\n"
+    t.a("remotedisk unmount ~/r")
+    t.D.sh(f"losetup -d {dev}; rm /root/raw.img")
+
+
 # ------------------------------------------------------------------ interface
 
 class Screen:
@@ -519,6 +653,16 @@ def install_connect_list_mount(t):
 
 
 @test("service")
+def encrypted_disk_through_the_service(t):
+    installed(t)
+    dev = luks_disk(t)
+    t.a(f"remotedisk mount remotedisk@desktop {dev} ~/s", pty=[("passphrase of", LUKS_PW + "\n")])  # no sudo at all
+    assert t.a("cat ~/s/f; stat -c %u ~/s/f") == "hidden\n1000\n"
+    t.a("echo new > ~/s/g; remotedisk unmount ~/s")
+    luks_locked_again(t, dev, "new\n")
+
+
+@test("service")
 def the_key_opens_nothing_else(t):
     installed(t)
     ssh = f"ssh -o BatchMode=yes -o IdentitiesOnly=yes -i {KEY}"
@@ -657,6 +801,35 @@ def menus_connect_list_select(t):
     s.keys("Escape")
     s.see("ENDED 0")
     assert "Nothing" in t.a("tmux kill-server; mv ~/.ssh/config.old ~/.ssh/config; remotedisk saved")
+
+
+@test("service2")
+def update_keeps_disks_mounted(t):
+    installed(t)
+    t.a("remotedisk mount remotedisk@desktop DATA ~/d; echo 1 > ~/d/f")
+    pid = t.a("cat $XDG_RUNTIME_DIR/remotedisk/*/pid")
+    cpid = t.a("systemctl --user show -p MainPID --value remotedisk")
+    spid = t.D.sh("systemctl show -p MainPID --value remotedisk-server")
+    # This checkout follows another one, which has a new commit that even
+    # changes update.sh itself.
+    g = "git -c user.name=t -c user.email=t@t"
+    t.a(f"""cd ~/src && git init -q && git add -A && {g} commit -qm one && git clone -q --bare . ~/up.git
+git remote add origin ~/up.git && git fetch -q origin && git branch -q -u origin/$(git branch --show-current)
+git clone -q ~/up.git ~/other && cd ~/other && echo '# changed' >> update.sh && {g} commit -qam 'a new version' && git push -q""")
+    # The VMs cannot build: the build directory is read-only here.
+    t.a("mkdir -p ~/bin; printf '#!/bin/sh\\necho building\\n' > ~/bin/make; chmod +x ~/bin/make")
+    sudo = [("password for alice", "alice-pw\n"), ("password for bob", "bob-pw\n")]
+    out = t.a("cd ~/src && PATH=~/bin:$PATH ./update.sh --on desk", pty=sudo, timeout=90)
+    assert "new: " in out and "a new version" in out and "building" in out, out
+    assert "remotedisk is up to date" in out and "server on desktop is up to date" in out, out
+    assert t.a("tail -n 1 ~/src/update.sh") == "# changed\n"
+    # Services restarted, the mounted disk never noticed.
+    assert t.a("systemctl --user show -p MainPID --value remotedisk") != cpid
+    assert t.D.sh("systemctl show -p MainPID --value remotedisk-server") != spid
+    assert t.a("echo 2 >> ~/d/f; cat ~/d/f; cat $XDG_RUNTIME_DIR/remotedisk/*/pid") == "1\n2\n" + pid
+    assert "connected" in t.state()
+    assert "Already the newest version" in t.a("cd ~/src && PATH=~/bin:$PATH ./update.sh", pty=sudo)
+    t.a("rm -rf ~/up.git ~/other ~/bin ~/src/.git; remotedisk unmount ~/d")
 
 
 @test("service2")

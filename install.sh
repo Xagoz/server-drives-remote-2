@@ -27,6 +27,10 @@ Usage:
       --user USER    whose permissions clients get (default: you)
       --on HOST      do it on HOST, over ssh, instead of on this computer
 
+  install.sh client|server --update [--on HOST]
+      Replace the programs with the ones built here, keeping keys, settings
+      and saved computers. Mounted disks keep working. See also: update.sh
+
   install.sh client|server --uninstall
 X
 }
@@ -39,7 +43,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 arch=$(uname -m)
 role=${1:-}
 [ $# -gt 0 ] && shift
-server='' key='' user='' on='' uninstall=''
+server='' key='' user='' on='' uninstall='' update=''
 while [ $# -gt 0 ]; do
     case $1 in
         --server|--key|--user|--on)
@@ -49,6 +53,7 @@ while [ $# -gt 0 ]; do
                 server="$server $2" ;; --key) key=$2 ;; --user) user=$2 ;; --on) on=$2 ;; esac
             shift 2 ;;
         --uninstall) uninstall=1; shift ;;
+        --update) update=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "unknown option $1" ;;
     esac
@@ -84,13 +89,13 @@ read_key() {
 }
 
 server_on() {
-    read_key
+    [ -n "$update" ] || read_key
     d=$(mktemp -d)
     trap 'rm -rf "$d"' EXIT
     mkdir "$d/build"
     cp -r "$here/install.sh" "$here/contrib" "$here/README.md" "$d/"
     cp "$here"/build/helper-* "$d/build/" 2>/dev/null || die "run make first"
-    printf '%s\n' "$pub" > "$d/key.pub"
+    [ -n "$update" ] || printf '%s\n' "$pub" > "$d/key.pub"
     r=$(tar -C "$d" -czf - . | ssh -- "$on" 'd=$(mktemp -d) && tar -C "$d" -xzf - && echo "RD-DIR $d"' | sed -n 's/^RD-DIR //p')
     case $r in /*) ;; *) die "could not copy the files to $on" ;; esac
     u=''
@@ -98,7 +103,9 @@ server_on() {
         case $user in *[!A-Za-z0-9._-]*) die "bad user name" ;; esac
         u="--user $user"
     fi
-    ssh -t -- "$on" "sh $r/install.sh server --key $r/key.pub $u; r=\$?; rm -rf $r; exit \$r"
+    what="--key $r/key.pub $u"
+    [ -z "$update" ] || what=--update
+    ssh -t -- "$on" "sh $r/install.sh server $what; r=\$?; rm -rf $r; exit \$r"
 }
 
 check_sshd() {
@@ -110,6 +117,29 @@ check_sshd() {
         note "sshd only lets certain users in. Add $ACCOUNT to AllowUsers or AllowGroups"
     fi
     systemctl is-active -q sshd ssh sshd.socket ssh.socket 2>/dev/null || note "sshd does not seem to run. Enable it, or nobody can connect"
+}
+
+start_server() {
+    root systemctl daemon-reload
+    root systemctl enable -q remotedisk-server.service
+    # Sessions are separate processes and keep running (KillMode=process).
+    root systemctl restart remotedisk-server.service
+    i=0
+    while [ ! -S /run/remotedisk/server.sock ]; do
+        i=$((i + 1))
+        [ $i -lt 50 ] || { root journalctl -n 5 --no-pager -u remotedisk-server.service >&2; die "the service did not start"; }
+        sleep 0.1
+    done
+}
+
+update_server() {
+    [ -f "$CONF" ] && [ -e "$SUNIT" ] || die "the server is not installed here. Use: install.sh server --key KEY"
+    [ -f "$here/build/helper-$arch" ] || die "build/helper-$arch is missing. Run make (or: make helper TARGET=$arch-unknown-linux-gnu)"
+    root install -Dm755 "$here/build/helper-$arch" "$LIB/helper-$arch"
+    root install -Dm644 "$here/README.md" "$PREFIX/share/doc/remotedisk/README.md"
+    unit remotedisk-server.service "$SUNIT"
+    start_server
+    echo "The remotedisk server on $(uname -n) is up to date."
 }
 
 install_server() {
@@ -144,15 +174,7 @@ install_server() {
     root install -Dm644 "$t" "$CONF"
     rm -f "$t"
     unit remotedisk-server.service "$SUNIT"
-    root systemctl daemon-reload
-    root systemctl enable -q remotedisk-server.service
-    root systemctl restart remotedisk-server.service
-    i=0
-    while [ ! -S /run/remotedisk/server.sock ]; do
-        i=$((i + 1))
-        [ $i -lt 50 ] || { root journalctl -n 5 --no-pager -u remotedisk-server.service >&2; die "the service did not start"; }
-        sleep 0.1
-    done
+    start_server
     check_sshd
     echo "The remotedisk server runs, now and after every boot."
     echo "Clients with this key can use any disk of this computer, as user $user:"
@@ -186,6 +208,9 @@ uninstall_server() {
 
 install_client() {
     [ "$(id -u)" != 0 ] || die "run this as yourself, not as root. It uses sudo where needed"
+    if [ -n "$update" ]; then
+        [ -e "$PREFIX/bin/remotedisk" ] || die "remotedisk is not installed here. Use: install.sh client"
+    fi
     if [ ! -x "$here/build/remotedisk" ] || [ ! -f "$here/build/helper-$arch" ]; then make -C "$here"; fi
     root install -Dm755 "$here/build/remotedisk" "$PREFIX/bin/remotedisk"
     for h in "$here"/build/helper-*; do root install -Dm755 "$h" "$LIB/${h##*/}"; done
@@ -196,7 +221,12 @@ install_client() {
     have fusermount3 || have fusermount || note "shared mode needs the fuse3 package"
     if have systemctl; then
         unit remotedisk.service "$CUNIT"
-        if systemctl --user daemon-reload 2>/dev/null; then
+        if [ -n "$update" ]; then
+            # As it was: a running service runs the new version, a disabled one stays so.
+            if systemctl --user daemon-reload 2>/dev/null && systemctl --user is-active -q remotedisk.service; then
+                systemctl --user restart remotedisk.service
+            fi
+        elif systemctl --user daemon-reload 2>/dev/null; then
             systemctl --user enable -q remotedisk.service
             systemctl --user restart remotedisk.service
         else
@@ -205,6 +235,10 @@ install_client() {
         fi
     else
         note "no systemd: saved disks are only mounted while “remotedisk service” runs"
+    fi
+    if [ -n "$update" ]; then
+        echo "remotedisk is up to date. Disks mounted now keep the old version until they are mounted again."
+        return 0
     fi
     echo "remotedisk is installed."
     [ -n "$server$key" ] || { echo "Start with: remotedisk"; return 0; }
@@ -245,6 +279,7 @@ case $role in
     server)
         if [ -n "$uninstall" ]; then uninstall_server
         elif [ -n "$on" ]; then server_on
+        elif [ -n "$update" ]; then update_server
         else install_server; fi ;;
     -h|--help|'') usage ;;
     *) usage >&2; die "say client or server" ;;

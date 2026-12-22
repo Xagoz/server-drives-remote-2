@@ -170,7 +170,8 @@ fn browse(ui: &Tui, t: Target) -> Res<()> {
 }
 
 fn describe(d: &Disk) -> String {
-    let mut p = vec![human(d.size), d.fstype.clone()];
+    let kind = if d.luks { "encrypted (LUKS)" } else if d.raw() { "no known file system" } else { &d.fstype };
+    let mut p = vec![human(d.size), kind.to_string()];
     p.extend([&d.label, &d.model].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()));
     if !d.mounted.is_empty() {
         p.push(format!("at {}", d.mounted));
@@ -195,7 +196,16 @@ fn choose(ui: &Tui, conn: &Conn, host: &str) -> Res<Option<Request>> {
     let mut q = Request::new(what);
     if let Ok(d) = &q.what {
         q.ro = d.ro;
-        if d.noexclusive.is_empty() {
+        if d.raw() {
+            if !d.noexclusive.is_empty() {
+                return Err(format!("{} has no file system that {host} recognizes, and cannot be used exclusively either: {}.", d.path, d.noexclusive));
+            }
+            let t = format!("{} has no file system that {host} recognizes. It can only be used exclusively: this computer gets the whole disk, and mounts it if it recognizes the file system. Otherwise you get the disk itself, as a device.\n\nContinue?", d.path);
+            if !ui.yesno("Exclusive only", &t) {
+                return Ok(None);
+            }
+            q.exclusive = true;
+        } else if d.noexclusive.is_empty() {
             let rows = [
                 ("Shared", "The remote computer can keep using the disk"),
                 ("Exclusive", "Take it over: faster, but only you can use it. Needs sudo here too"),

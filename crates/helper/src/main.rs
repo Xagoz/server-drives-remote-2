@@ -34,6 +34,22 @@ impl Args {
     }
 }
 
+/// The passphrase comes on stdin as `RD-KEY <hex>`, maybe after the line sudo
+/// read its password from, or did not need after all.
+fn read_key() -> Res<Vec<u8>> {
+    let mut line = String::new();
+    for _ in 0..4 {
+        line.clear();
+        if std::io::stdin().read_line(&mut line).ctx("passphrase")? == 0 {
+            break;
+        }
+        if let Some(h) = line.trim_end().strip_prefix("RD-KEY ") {
+            return (0..h.len()).step_by(2).map(|i| h.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect::<Option<Vec<u8>>>().ok_or("bad passphrase encoding".into());
+        }
+    }
+    Err("no passphrase given".into())
+}
+
 fn run(cmd: &str, a: Args) -> Res<()> {
     let owner = a.pair("owner").ok().map(|o| o.0);
     match cmd {
@@ -68,6 +84,7 @@ fn run(cmd: &str, a: Args) -> Res<()> {
                 cache_ms: a.num("cache")?,
                 ro: a.on("ro"),
                 grace: Duration::from_secs(a.num("grace")?),
+                luks: if a.on("luks") { Some(read_key()?) } else { None },
             };
             let info = session::start(o)?;
             println!("RD-OK {info}");
