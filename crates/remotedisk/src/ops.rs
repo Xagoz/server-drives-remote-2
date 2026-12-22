@@ -15,6 +15,8 @@ pub trait Ask {
     fn step(&self, msg: &str);
     /// Run something that may ask questions on the terminal itself.
     fn terminal(&self, f: &mut dyn FnMut() -> Res<()>) -> Res<()>;
+    /// Something worth knowing that does not stop anything.
+    fn warn(&self, _msg: &str) {}
 }
 
 pub const CANCELLED: &str = "Cancelled";
@@ -99,6 +101,9 @@ pub fn connect(target: Target, ask: &dyn Ask) -> Res<Conn> {
         c.unattended = c.ssh.asks_nothing();
     }
     c.ssh.install_helper()?;
+    if let Some(w) = c.ssh.version_warning() {
+        ask.warn(&w);
+    }
     Ok(c)
 }
 
@@ -208,6 +213,8 @@ pub struct Request {
     pub exclusive: bool,
     /// Exclusive: unmount it on the remote machine first (and mount it again later).
     pub unmount: bool,
+    /// Exclusive, LUKS: pass it on still locked; the user unlocks it here.
+    pub locked: bool,
     pub ro: bool,
     pub target: Option<PathBuf>,
     pub cache_ms: u64,
@@ -217,7 +224,7 @@ pub struct Request {
 }
 impl Request {
     pub fn new(what: Result<Disk, String>) -> Request {
-        Request { what, exclusive: false, unmount: false, ro: false, target: None, cache_ms: 1000, grace: 24 * 3600, window: 16, dirty: 64 }
+        Request { what, exclusive: false, unmount: false, locked: false, ro: false, target: None, cache_ms: 1000, grace: 24 * 3600, window: 16, dirty: 64 }
     }
 }
 
@@ -261,6 +268,9 @@ pub fn mount(mut conn: Conn, q: &Request, ask: &dyn Ask) -> Res<Mounted> {
         let h = &conn.ssh.target.host;
         return Err(format!("{} has no file system that {h} recognizes, so it can only be used exclusively (--exclusive). Or mount it on {h} first.", d.path));
     }
+    if q.locked && !(q.exclusive && q.what.as_ref().is_ok_and(|d| d.luks)) {
+        return Err("Only a locked encrypted (LUKS) disk can be passed on locked, and only exclusively".into());
+    }
     if q.exclusive {
         match &q.what {
             Err(_) => return Err("Exclusive mode needs a disk, not a directory".into()),
@@ -288,6 +298,8 @@ pub fn mount(mut conn: Conn, q: &Request, ask: &dyn Ask) -> Res<Mounted> {
     let common = format!("--id {session} --local {uid}:{gid} --cache {} --grace {} --ro {}", q.cache_ms, q.grace, q.ro as u8);
     ask.step("Starting on the remote machine...");
     let started = match &q.what {
+        // The device as it is: this computer gets it, still encrypted.
+        Ok(d) if q.locked => conn.sudo(&format!("start --kind block --dev {} --unmount 0 --luks 0 {common}", sq(&d.path)), ask),
         Ok(d) if d.luks => {
             let kind = if q.exclusive { "block" } else { "device" };
             conn.sudo_luks(&format!("start --kind {kind} --dev {} --fstype crypto_LUKS --unmount 0 --luks 1 {common}", sq(&d.path)), ask, Some(&d.path))

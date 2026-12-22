@@ -89,14 +89,21 @@ read_key() {
 }
 
 server_on() {
+    case $on in
+        "$ACCOUNT"@*) die "log in to $on with your own account, which has sudo, not as $ACCOUNT: --on you@${on#*@}" ;;
+    esac
     [ -n "$update" ] || read_key
     d=$(mktemp -d)
-    trap 'rm -rf "$d"' EXIT
-    mkdir "$d/build"
-    cp -r "$here/install.sh" "$here/contrib" "$here/README.md" "$d/"
-    cp "$here"/build/helper-* "$d/build/" 2>/dev/null || die "run make first"
-    [ -n "$update" ] || printf '%s\n' "$pub" > "$d/key.pub"
-    r=$(tar -C "$d" -czf - . | ssh -- "$on" 'd=$(mktemp -d) && tar -C "$d" -xzf - && echo "RD-DIR $d"' | sed -n 's/^RD-DIR //p')
+    trap 'ssh -o ControlPath="$d/cm" -O exit -- "$on" 2>/dev/null; rm -rf "$d"' EXIT
+    mkdir -p "$d/files/build"
+    cp -r "$here/install.sh" "$here/contrib" "$here/README.md" "$d/files/"
+    cp "$here"/build/helper-* "$d/files/build/" 2>/dev/null || die "run make first"
+    [ -n "$update" ] || printf '%s\n' "$pub" > "$d/files/key.pub"
+    # One login for both steps: a password is asked once. Each remote command
+    # runs in sh, whatever the login shell there is.
+    cm="-o ControlMaster=auto -o ControlPath=$d/cm -o ControlPersist=120"
+    # shellcheck disable=SC2086
+    r=$(tar -C "$d/files" -czf - . | ssh $cm -- "$on" "exec sh -c 'd=\$(mktemp -d) && tar -C \"\$d\" -xzf - && echo RD-DIR \$d'" | sed -n 's/^RD-DIR //p')
     case $r in /*) ;; *) die "could not copy the files to $on" ;; esac
     u=''
     if [ -n "$user" ]; then
@@ -105,7 +112,9 @@ server_on() {
     fi
     what="--key $r/key.pub $u"
     [ -z "$update" ] || what=--update
-    ssh -t -- "$on" "sh $r/install.sh server $what; r=\$?; rm -rf $r; exit \$r"
+    tty=''; [ -t 0 ] && tty=-t
+    # shellcheck disable=SC2086
+    ssh $cm $tty -- "$on" "exec sh -c 'sh $r/install.sh server $what; r=\$?; rm -rf $r; exit \$r'"
 }
 
 check_sshd() {

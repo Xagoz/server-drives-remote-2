@@ -118,7 +118,9 @@ fn plan(line: &str, u: &User, scan: impl Fn() -> Res<Vec<disks::Disk>>) -> Res<V
                     add("dev", dev.to_string());
                     add("fstype", d["fstype"].clone());
                     // The passphrase follows on stdin, which the helper gets.
-                    add("luks", if d.get("luks").is_some_and(|l| l == "1") { "1" } else { "0" }.into());
+                    // Exclusive mode may also pass it on locked.
+                    let locked = kind == "block" && given.get("luks") == Some(&"0");
+                    add("luks", if luks && !locked { "1" } else { "0" }.into());
                     add("unmount", if given.get("unmount") == Some(&"1") { "1" } else { "0" }.into());
                 }
                 _ => return Err("bad --kind".into()),
@@ -154,7 +156,7 @@ fn handle(mut c: UnixStream, allowed: u32) -> Res<()> {
         }
         // Who the client acts as, which is not who runs this.
         ("hello" | "remotedisk whoami", Ok(u)) => {
-            let _ = writeln!(say, "RD-SERVICE version=\"1\"\nRD-ID {}:{}", u.uid, u.gid);
+            let _ = writeln!(say, "RD-SERVICE version=\"1\" arch=\"{}\" build=\"{}\"\nRD-ID {}:{}", std::env::consts::ARCH, build(), u.uid, u.gid);
             0
         }
         (l, Ok(u)) => match plan(l, &u, disks::scan) {
@@ -178,6 +180,7 @@ fn handle(mut c: UnixStream, allowed: u32) -> Res<()> {
 pub fn serve() -> Res<()> {
     let allowed = user(ACCOUNT)?;
     configured_user()?; // fail at startup rather than at first use
+    build();
     let _ = fs::create_dir("/run/remotedisk");
     let _ = fs::remove_file(SOCKET);
     let l = UnixListener::bind(SOCKET).ctx(SOCKET)?;
@@ -210,6 +213,18 @@ pub fn gateway() -> i32 {
     ask().unwrap_or_else(|e| {
         eprintln!("The remotedisk server service is not available: {e}");
         UNAVAILABLE
+    })
+}
+
+/// Which build of the helper this is, the same way the client names its
+/// copy: the client compares the two. Read from the running program, which
+/// an update may have replaced on disk already.
+fn build() -> &'static str {
+    static B: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    B.get_or_init(|| {
+        let b = fs::read("/proc/self/exe").unwrap_or_default();
+        let h = |seed: u64| b.iter().fold(seed, |h, &x| (h ^ x as u64).wrapping_mul(0x100000001b3));
+        format!("{:016x}{:016x}", h(0xcbf29ce484222325), h(0x9ae16a3b2f90404f))
     })
 }
 
@@ -259,5 +274,11 @@ mod tests {
         assert!(start("device", "/dev/sdb1").unwrap().windows(2).any(|w| w == ["--luks", "0"]));
         assert!(start("device", "/dev/sdd").is_err_and(|e| e.contains("only be used exclusively")));
         assert!(start("block", "/dev/sdd").is_ok());
+        // Exclusive may pass a LUKS disk on locked; shared always unlocks it.
+        let luks = |k: &str, v: &str| go(&format!("remotedisk start --kind {k} --dev /dev/sdc --luks {v} --id {ID} --local 1:1 --cache 1 --grace 1 --ro 0")).unwrap();
+        assert!(luks("block", "0").windows(2).any(|w| w == ["--luks", "0"]));
+        assert!(luks("block", "1").windows(2).any(|w| w == ["--luks", "1"]));
+        assert!(luks("device", "0").windows(2).any(|w| w == ["--luks", "1"]));
     }
 }
+

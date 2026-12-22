@@ -427,6 +427,28 @@ def encrypted_disk_locked_after_a_crash(t):
     luks_locked_again(t, dev)
 
 
+@test("luks")
+def encrypted_disk_passed_on_locked(t):
+    dev = luks_disk(t)
+    t.fails(t.a, f"remotedisk mount --shared --locked desk {dev} ~/k", "exclusive")
+    out = t.a(f"remotedisk mount --locked desk {dev} ~/k", pty=[SUDO_BOB, SUDO_ALICE])
+    assert "still locked" in out, out
+    nbd = nbd_of(out)
+    # The desktop never saw the passphrase: nothing is unlocked there.
+    assert t.D.sh("ls /dev/mapper").split() == ["control"]
+    assert t.a(f"stat -c %U {nbd}") == "alice\n"
+    # Unlocked and mounted here, outside remotedisk.
+    k = f"modprobe dm_crypt; printf %s '{LUKS_PW}' | cryptsetup open --key-file=- {nbd} mine"
+    assert t.L.sh(f"{k}; mount /dev/mapper/mine /mnt; cat /mnt/f; echo new > /mnt/g; umount /mnt") == "hidden\n"
+    # Going away under an unlocked volume would lose data.
+    t.fails(t.a, "remotedisk unmount ~/k", "still unlocked here")
+    assert "exclusive" in t.state()
+    t.L.sh("cryptsetup close mine")
+    t.a("remotedisk unmount ~/k")
+    assert t.L.sh(f"stat -c %U {nbd}").strip() == "root"
+    luks_locked_again(t, dev, "new\n")
+
+
 # ------------------------------------------------------- no known file system
 
 
@@ -819,7 +841,14 @@ git clone -q ~/up.git ~/other && cd ~/other && echo '# changed' >> update.sh && 
     # The VMs cannot build: the build directory is read-only here.
     t.a("mkdir -p ~/bin; printf '#!/bin/sh\\necho building\\n' > ~/bin/make; chmod +x ~/bin/make")
     sudo = [("password for alice", "alice-pw\n"), ("password for bob", "bob-pw\n")]
-    out = t.a("cd ~/src && PATH=~/bin:$PATH ./update.sh --on desk", pty=sudo, timeout=90)
+    t.fails(t.a, "cd ~/src && ./install.sh server --update --on remotedisk@desktop", "your own account")
+    # A login shell that is not sh, such as fish, gets every command through sh.
+    t.D.sh("""printf '#!/bin/sh\\ncase "$2" in "exec sh -c "*) exec /bin/sh -c "$2" ;; esac\\necho "not sh: $2" >&2; exit 1\\n' > /etc/notsh
+chmod 755 /etc/notsh; echo /etc/notsh >> /etc/shells; usermod -s /etc/notsh bob""")
+    try:
+        out = t.a("cd ~/src && PATH=~/bin:$PATH ./update.sh --on desk", pty=sudo, timeout=90)
+    finally:
+        t.D.sh("usermod -s /bin/bash bob; sed -i /notsh/d /etc/shells")
     assert "new: " in out and "a new version" in out and "building" in out, out
     assert "remotedisk is up to date" in out and "server on desktop is up to date" in out, out
     assert t.a("tail -n 1 ~/src/update.sh") == "# changed\n"
@@ -830,6 +859,22 @@ git clone -q ~/up.git ~/other && cd ~/other && echo '# changed' >> update.sh && 
     assert "connected" in t.state()
     assert "Already the newest version" in t.a("cd ~/src && PATH=~/bin:$PATH ./update.sh", pty=sudo)
     t.a("rm -rf ~/up.git ~/other ~/bin ~/src/.git; remotedisk unmount ~/d")
+
+
+@test("service2")
+def warns_about_another_server_version(t):
+    installed(t)
+    # The installed program, not the one in the build directory.
+    rd = "/usr/local/bin/remotedisk list remotedisk@desktop"
+    assert "Note" not in t.a(rd)
+    # This computer was updated, the server not.
+    h = "/usr/local/lib/remotedisk/helper-$(uname -m)"
+    t.L.sh(f"cp {h} /root/h; printf x >> {h}")
+    try:
+        out = t.a(rd)
+    finally:
+        t.L.sh(f"mv /root/h {h}")
+    assert "different version" in out and "update.sh --on you@desktop" in out, out
 
 
 @test("service2")

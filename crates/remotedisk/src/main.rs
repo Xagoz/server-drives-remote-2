@@ -43,6 +43,9 @@ Mount options:
                      cannot use it meanwhile. Needs sudo on both machines
   --unmount-remote   with --exclusive: unmount it on HOST first, and mount it
                      again when finished
+  --locked           an encrypted (LUKS) disk: do not unlock it on HOST, but
+                     pass it on exclusively, still locked. You unlock it here
+                     yourself (file manager, or cryptsetup open /dev/nbdN)
   --save             shared: mount it automatically from now on, at every login
                      (needs the client service, see README)
   --read-only        do not change anything
@@ -91,6 +94,9 @@ impl Ask for Cli {
     fn terminal(&self, f: &mut dyn FnMut() -> Res<()>) -> Res<()> {
         f()
     }
+    fn warn(&self, msg: &str) {
+        eprintln!("Note: {msg}");
+    }
 }
 
 fn table(rows: &[Vec<String>]) {
@@ -132,7 +138,7 @@ impl Args {
                 }
                 "-p" | "-J" | "-o" => r.ssh.extend([x.clone(), val(&x)?]),
                 "--cache" | "--read-ahead" | "--write-buffer" | "--grace" | "--stop" | "--name" => r.flags.push((x.clone(), val(&x)?)),
-                "--shared" | "--exclusive" | "--unmount-remote" | "--read-only" | "--force" | "--all" | "--save" => r.flags.push((x, String::new())),
+                "--shared" | "--exclusive" | "--unmount-remote" | "--locked" | "--read-only" | "--force" | "--all" | "--save" => r.flags.push((x, String::new())),
                 _ if x.starts_with('-') => return Err(format!("Unknown option {x}. See remotedisk --help")),
                 _ => r.pos.push(x),
             }
@@ -220,12 +226,16 @@ fn run(cmd: &str, a: Args) -> Res<()> {
             Ok(())
         }
         "mount" => {
-            a.only(&["--shared", "--exclusive", "--unmount-remote", "--read-only", "--cache", "--read-ahead", "--write-buffer", "--grace", "--save"], 2, 3)?;
+            a.only(&["--shared", "--exclusive", "--unmount-remote", "--locked", "--read-only", "--cache", "--read-ahead", "--write-buffer", "--grace", "--save"], 2, 3)?;
             if a.has("--shared") && a.has("--exclusive") {
                 return Err("Choose either --shared or --exclusive".into());
             }
             let mut q = Request::new(Err(String::new()));
-            q.exclusive = a.has("--exclusive");
+            if a.has("--shared") && a.has("--locked") {
+                return Err("--locked is exclusive: this computer gets the whole disk".into());
+            }
+            q.locked = a.has("--locked");
+            q.exclusive = a.has("--exclusive") || q.locked;
             q.unmount = a.has("--unmount-remote");
             q.ro = a.has("--read-only");
             q.cache_ms = (a.num("--cache", 1.0)? * 1000.0) as u64;

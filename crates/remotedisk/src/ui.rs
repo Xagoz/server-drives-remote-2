@@ -25,6 +25,9 @@ impl Ask for Ui<'_> {
             f()
         })
     }
+    fn warn(&self, msg: &str) {
+        self.0.msgbox("Note", msg);
+    }
 }
 
 /// Host names from ~/.ssh/config, without patterns.
@@ -206,12 +209,18 @@ fn choose(ui: &Tui, conn: &Conn, host: &str) -> Res<Option<Request>> {
             }
             q.exclusive = true;
         } else if d.noexclusive.is_empty() {
-            let rows = [
+            let mut rows = vec![
                 ("Shared", "The remote computer can keep using the disk"),
                 ("Exclusive", "Take it over: faster, but only you can use it. Needs sudo here too"),
             ];
+            if d.luks {
+                rows[0].1 = "Unlocked on the remote computer, which can keep using it";
+                rows[1].1 = "Unlocked on the remote computer, then taken over: faster. Needs sudo here too";
+                rows.push(("Still locked", "Exclusive, but the remote computer does not unlock it: you unlock it here yourself"));
+            }
             let Some(m) = ui.radiolist("Mode", "How do you want to use the disk?", &rows, 0) else { return Ok(None) };
-            q.exclusive = m == 1;
+            q.exclusive = m >= 1;
+            q.locked = m == 2;
             if q.exclusive && !d.mounted.is_empty() {
                 let t = format!("{} is mounted at {} on {host}.\n\nUnmount it there now? Programs there lose access to it. It is mounted again when you are finished.", d.path, d.mounted);
                 if !ui.yesno("Unmount on the remote computer", &t) {

@@ -59,6 +59,10 @@ Run it again with another `--key` to allow another key, and with `--uninstall` t
 
 Keys, settings and saved computers stay. Mounted disks keep working, and use the new version once they are mounted again. `--no-pull` installs the files as they are.
 
+`--on` logs in with your own account there, the one with sudo, not as `remotedisk`; that account only works for the disks. It runs everything there in `sh`, so any login shell is fine (fish too), and asks for a password at most once per server. A server with another processor needs its helper built first (`make helper TARGET=aarch64-unknown-linux-gnu`).
+
+When this computer and a server run different versions, remotedisk says so when it connects (`Note: The remotedisk server on desktop is a different version...`). Update the one that is behind.
+
 ### The server service
 
 `remotedisk-server.service` starts at boot. It opens no port: clients come in through the normal sshd, as the new account `remotedisk`, which has no password and accepts only the keys you gave. sshd ties those keys to one program that can list disks and use them, but gives no shell and no port forwarding.
@@ -92,6 +96,19 @@ In both modes, files of your remote user appear as yours, even if the user IDs d
 ## Encrypted disks
 
 A LUKS volume that is locked on the remote computer is listed as `LUKS`. Choose it, type its passphrase, and remotedisk unlocks it there for as long as it is mounted, in either mode. Afterwards it is locked again, also if the session ended in a crash. The passphrase goes through ssh to `cryptsetup`, never on a command line. This needs root there (sudo, or the server service) and `cryptsetup`, and cannot be mounted automatically at login. A volume that is already unlocked appears as the disk inside it.
+
+To unlock it on this computer instead, so that the passphrase never reaches the remote computer, choose *Still locked* in the menu, or:
+
+```sh
+remotedisk mount --locked desktop /dev/sdc ~/secret
+sudo cryptsetup open /dev/nbd0 secret    # or unlock it in your file manager
+sudo mount /dev/mapper/secret /mnt
+# ... and when finished:
+sudo umount /mnt; sudo cryptsetup close secret
+remotedisk unmount ~/secret
+```
+
+This is exclusive mode: the remote computer passes on the encrypted device as it is, and this computer gets it as `/dev/nbdN` (the note after mounting names it), owned by you until you unmount it. remotedisk refuses to unmount while it is still unlocked here, so close it first.
 
 ## When the connection drops
 

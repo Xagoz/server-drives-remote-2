@@ -12,6 +12,9 @@ impl Ask for Quiet {
         None
     }
     fn step(&self, _: &str) {}
+    fn warn(&self, msg: &str) {
+        eprintln!("{msg}");
+    }
     fn terminal(&self, _: &mut dyn FnMut() -> Res<()>) -> Res<()> {
         Err("ssh cannot log in without asking something. Use a key without a passphrase or an agent, and connect once by hand to accept the host key".into())
     }

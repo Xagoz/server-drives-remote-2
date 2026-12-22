@@ -57,6 +57,8 @@ pub struct Ssh {
     helper: (PathBuf, String),
     /// The other side runs the server service: no helper to copy, no sudo.
     pub service: bool,
+    /// What the service said about itself: arch and build.
+    hello: String,
 }
 
 /// Where the helper binaries are, for the given `uname -m`.
@@ -80,7 +82,7 @@ fn fnv(b: &[u8]) -> String {
 
 impl Ssh {
     pub fn new(target: Target, dir: PathBuf) -> Ssh {
-        let mut s = Ssh { target, dir, ciphers: None, helper: Default::default(), service: false };
+        let mut s = Ssh { target, dir, ciphers: None, helper: Default::default(), service: false, hello: String::new() };
         // AES-GCM is several times faster than the default on any CPU with
         // AES instructions. Only prefer it if the user did not choose.
         if fs::read_to_string("/proc/cpuinfo").is_ok_and(|c| c.contains(" aes ")) {
@@ -202,6 +204,7 @@ impl Ssh {
                 let (code, hello, err) = self.sub_raw("hello")?;
                 if hello.contains("RD-SERVICE") {
                     self.service = true;
+                    self.hello = hello;
                     return Ok(());
                 }
                 parse_helper(code, &hello, &err, false)?;
@@ -223,6 +226,26 @@ impl Ssh {
             (0, ..) => Ok(()),
             (_, _, e) => Err(format!("Could not copy the helper to the remote machine: {}", e.trim())),
         }
+    }
+    /// The server service runs another build of the helper than the one
+    /// here: one of the two computers was updated, the other not.
+    pub fn version_warning(&self) -> Option<String> {
+        let field = |k: &str| {
+            let l = self.hello.lines().find(|l| l.starts_with("RD-SERVICE"))?;
+            let i = l.find(&format!("{k}=\""))? + k.len() + 2;
+            Some(l[i..].split('"').next()?.to_string())
+        };
+        if !self.service {
+            return None;
+        }
+        let host = &self.target.host;
+        let host = host.rsplit('@').next().unwrap_or(host);
+        let advice = format!("Things may not work until both are the same. Update it: ./update.sh --on you@{host}");
+        let (Some(arch), Some(build)) = (field("arch"), field("build")) else {
+            return Some(format!("The remotedisk server on {host} is older than remotedisk here. {advice}"));
+        };
+        let mine = fs::read(helper_path(&arch).ok()?).ok()?;
+        (fnv(&mine) != build).then(|| format!("The remotedisk server on {host} is a different version than remotedisk here. {advice}"))
     }
     fn helper_var(&self) -> String {
         format!("f=\"$HOME/.cache/remotedisk/helper-{}\"", self.helper.1)

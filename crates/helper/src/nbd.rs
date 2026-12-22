@@ -180,9 +180,11 @@ pub fn run(o: Opts) -> Res<String> {
         if fstype.is_empty() {
             let b = std::process::Command::new("blkid").args(["-p", "-o", "value", "-s", "TYPE"]).arg(&path).output();
             fstype = b.map(|b| String::from_utf8_lossy(&b.stdout).trim().to_string()).unwrap_or_default();
-            if fstype.ends_with("_member") || fstype == "crypto_LUKS" || fstype == "swap" {
-                fstype.clear(); // not something to mount
-            }
+        }
+        // A locked LUKS volume, passed on as it is: the user unlocks it here.
+        let locked = fstype == "crypto_LUKS";
+        if fstype.ends_with("_member") || locked || fstype == "swap" {
+            fstype.clear(); // not something to mount
         }
         // Not even here: the device itself is what the user gets.
         let raw = fstype.is_empty();
@@ -194,7 +196,11 @@ pub fn run(o: Opts) -> Res<String> {
                 let _ = nbd.join();
                 return Err(e);
             }
-            note = format!("No file system was recognized, so nothing is mounted at {}. The disk is {}, which is yours until you unmount it.", o.target.display(), path.display());
+            note = if locked {
+                format!("It is encrypted and still locked, so nothing is mounted at {t}. The disk is {p}, which is yours until you unmount it. Unlock it with your file manager, or: sudo cryptsetup open {p} NAME, then mount /dev/mapper/NAME. Close it again (sudo cryptsetup close NAME) before you unmount it here.", t = o.target.display(), p = path.display())
+            } else {
+                format!("No file system was recognized, so nothing is mounted at {}. The disk is {}, which is yours until you unmount it.", o.target.display(), path.display())
+            };
         } else if let Err(e) = disks::mount_dev(&path, &o.target, &fstype, o.local.0, o.local.1, o.ro) {
             let _ = ctl(&dev, DISCONNECT, 0);
             let _ = nbd.join();
@@ -230,6 +236,13 @@ pub fn run(o: Opts) -> Res<String> {
                 }
                 Err(_) => break,
             }
+            // The user may have unlocked or mounted the device itself: going
+            // away under that would lose data. Both hold it exclusively.
+            if raw && in_use(&path) {
+                let what = if locked { "is still unlocked here. Close it first: sudo cryptsetup close NAME" } else { "is still in use here (mounted?). Stop that first" };
+                let _ = writeln!(&control, "busy {} {what}", path.display());
+                continue;
+            }
             let r = if raw { Ok(0) } else { cvt(unsafe { libc::umount2(t.as_ptr(), libc::UMOUNT_NOFOLLOW) }) };
             // EINVAL: someone already unmounted it by hand.
             if let Some(e) = r.err().filter(|e| e.raw_os_error() != Some(libc::EINVAL)) {
@@ -251,6 +264,13 @@ pub fn run(o: Opts) -> Res<String> {
         let _ = nbd.join();
         Ok(())
     })
+}
+
+/// Something holds the device exclusively: a mount, or device mapper.
+fn in_use(dev: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let r = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(dev);
+    r.is_err_and(|e| e.raw_os_error() == Some(libc::EBUSY))
 }
 
 #[cfg(test)]
