@@ -231,9 +231,14 @@ install_client() {
     if have systemctl; then
         unit remotedisk.service "$CUNIT"
         if [ -n "$update" ]; then
-            # As it was: a running service runs the new version, a disabled one stays so.
-            if systemctl --user daemon-reload 2>/dev/null && systemctl --user is-active -q remotedisk.service; then
-                systemctl --user restart remotedisk.service
+            # A running service runs the new version. One that is off stays
+            # so, unless disks are to be kept across boots: they need it.
+            if systemctl --user daemon-reload 2>/dev/null; then
+                if systemctl --user is-active -q remotedisk.service; then
+                    systemctl --user restart remotedisk.service
+                elif [ -s "${XDG_CONFIG_HOME:-$HOME/.config}/remotedisk/mounts" ]; then
+                    systemctl --user enable -q --now remotedisk.service && echo "Started the client service, which mounts the disks you keep across boots."
+                fi
             fi
         elif systemctl --user daemon-reload 2>/dev/null; then
             systemctl --user enable -q remotedisk.service
@@ -277,6 +282,8 @@ uninstall_client() {
     systemctl --user disable -q --now remotedisk.service 2>/dev/null || true
     root systemctl --global disable -q remotedisk.service 2>/dev/null || true
     root rm -f "$CUNIT" "$PREFIX/bin/remotedisk" "$PREFIX/share/applications/remotedisk.desktop" "$LIB/remotedisk-open"
+    # Records of nbd devices; one still there belongs to a broken device.
+    root rmdir /run/remotedisk-nbd 2>/dev/null || true
     if have update-desktop-database; then root update-desktop-database -q "$PREFIX/share/applications" 2>/dev/null || true; fi
     systemctl --user daemon-reload 2>/dev/null || true
     [ -e "$SUNIT" ] || root rm -rf "$LIB" "$PREFIX/share/doc/remotedisk"

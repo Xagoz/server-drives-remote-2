@@ -28,6 +28,8 @@ remotedisk - use the disks of another Linux machine over ssh
   remotedisk status                           show what is mounted
   remotedisk unmount [--force] DIR|ID|--all   unmount
   remotedisk saved                            what is mounted automatically
+  remotedisk keep DIR|ID                      keep a mounted disk across boots:
+                                              mount it whenever you log in
   remotedisk forget DIR                       stop mounting it automatically
   remotedisk reconnect DIR|ID                 log in again (password logins)
   remotedisk sessions HOST [--stop ID|all]    leftovers on HOST after a crash
@@ -214,6 +216,10 @@ fn run(cmd: &str, a: Args) -> Res<()> {
             let t = std::path::absolute(&a.pos[0]).ctx("path")?.display().to_string();
             if store::forget_mount(&t)? { Ok(()) } else { Err(format!("{t} is not mounted automatically")) }
         }
+        "keep" => {
+            a.only(&[], 1, 1)?;
+            ops::keep(&find(ops::active()?, &a.pos[0])?, true)
+        }
         "service" => {
             a.only(&[], 0, 0)?;
             service::run()
@@ -254,6 +260,7 @@ fn run(cmd: &str, a: Args) -> Res<()> {
             let m = ops::mount(conn, &q, ask)?;
             if a.has("--save") {
                 store::save_mount(&ops::saved(host()?, &q, &m.target))?;
+                ops::service_on()?;
             }
             if !m.note.is_empty() {
                 eprintln!("Note: {}", m.note);

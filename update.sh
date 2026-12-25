@@ -77,6 +77,14 @@ make -C "$here" || die "the build failed; nothing was installed"
 # The installer is the new one now, too.
 [ -z "$client" ] || sh "$here/install.sh" client --update
 [ -z "$server" ] || sh "$here/install.sh" server --update
+# Disks kept across boots, and whether the service that mounts them runs.
+if [ -n "$client" ] && [ -s "${XDG_CONFIG_HOME:-$HOME/.config}/remotedisk/mounts" ]; then
+    echo "Kept mounted across boots:"
+    "$PREFIX/bin/remotedisk" saved | sed 's/^/  /'
+    if command -v systemctl >/dev/null && ! systemctl --user is-active -q remotedisk.service 2>/dev/null; then
+        echo "update.sh: the client service is not running, so they are not mounted at login. See: systemctl --user status remotedisk" >&2
+    fi
+fi
 for h in $on; do
     echo "Updating the server on $h..."
     sh "$here/install.sh" server --update --on "$h"

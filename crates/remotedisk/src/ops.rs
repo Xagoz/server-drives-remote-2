@@ -335,6 +335,10 @@ pub fn mount(mut conn: Conn, q: &Request, ask: &dyn Ask) -> Res<Mounted> {
     set("ro", (q.ro as u8).to_string());
     set("window", q.window.to_string());
     set("dirty", q.dirty.to_string());
+    // To keep it across boots later, from the menu: what to mount, or why not.
+    set("what", saved(conn.ssh.target.clone(), q, &target).what);
+    set("cache_ms", q.cache_ms.to_string());
+    set("nosave", conn.can_save(q).err().unwrap_or_default());
     let dir = conn.ssh.dir.clone();
     let daemon = daemon::write_conf(&dir, &conf).and_then(|_| spawn_daemon(&dir));
     if let Err(e) = daemon {
@@ -547,6 +551,44 @@ pub fn saved(host: Target, q: &Request, target: &Path) -> crate::store::Saved {
         Err(p) => p.clone(),
     };
     crate::store::Saved { host, what, target: target.into(), ro: q.ro, cache_ms: q.cache_ms }
+}
+
+/// Is this mount kept across logins and boots?
+pub fn kept(a: &Active) -> bool {
+    crate::store::mounts().iter().any(|s| s.target.display().to_string() == a.get("target"))
+}
+
+/// Keep a mount across logins and boots, or stop doing so. The client
+/// service mounts kept disks whenever the user logs in.
+pub fn keep(a: &Active, on: bool) -> Res<()> {
+    if !on {
+        crate::store::forget_mount(a.get("target"))?;
+        return Ok(());
+    }
+    if !a.get("nosave").is_empty() {
+        return Err(a.get("nosave").into());
+    }
+    if a.get("what").is_empty() {
+        return Err("An older remotedisk mounted this disk. Mount it again, and then keep it".into());
+    }
+    let opts = a.get("sshopts").split('\n').filter(|s| !s.is_empty()).map(String::from).collect();
+    crate::store::save_mount(&crate::store::Saved {
+        host: Target { host: a.get("host").into(), opts },
+        what: a.get("what").into(),
+        target: a.get("target").into(),
+        ro: a.get("ro") == "1",
+        cache_ms: a.get("cache_ms").parse().unwrap_or(1000),
+    })?;
+    service_on()
+}
+
+/// Make sure the client service runs, now and at every login.
+pub fn service_on() -> Res<()> {
+    let q = |a: &[&str]| Command::new("systemctl").arg("--user").args(a).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if q(&["is-enabled", "-q", "remotedisk.service"]) && q(&["is-active", "-q", "remotedisk.service"]) || q(&["enable", "--now", "-q", "remotedisk.service"]) {
+        return Ok(());
+    }
+    Err("It is saved, but the client service (remotedisk.service) could not be started, so nothing mounts it at login. Install it with: install.sh client".into())
 }
 
 /// Log in again for a mount that cannot do so by itself.

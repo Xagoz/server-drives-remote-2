@@ -53,7 +53,8 @@ pub fn run(mut first: Option<Target>) -> Res<()> {
         let mounts = ops::active()?;
         let mut rows: Vec<(String, String)> = vec![("Connect".into(), "Use a disk of another computer".into())];
         for m in &mounts {
-            rows.push((m.get("target").into(), format!("{} ({}, {})", m.get("source"), m.get("mode"), m.get("state"))));
+            let kept = if ops::kept(m) { " · kept" } else { "" };
+            rows.push((m.get("target").into(), format!("{} ({}, {}){kept}", m.get("source"), m.get("mode"), m.get("state"))));
         }
         // Broken devices left behind: offered only when there are some.
         let left = ops::leftovers(&Ui(&ui)).unwrap_or_default();
@@ -204,14 +205,18 @@ fn browse(ui: &Tui, t: Target) -> Res<()> {
     let conn = ops::connect(t.clone(), &ask)?;
     let _ = store::add_server(None, &t);
     let Some(q) = choose(ui, &conn, &t.host)? else { return Ok(()) };
-    let can_save = conn.can_save(&q).is_ok();
+    let can_save = conn.can_save(&q);
     let m = ops::mount(conn, &q, &ask)?;
     let note = if m.note.is_empty() { String::new() } else { format!("\n\n{}", m.note) };
     let text = format!("The disk is now at\n{}{note}", m.target.display());
-    if !can_save {
-        ui.msgbox("Mounted", &text);
-    } else if ui.menu("Mounted", &text, &[("Only now", ""), ("Always", "Also mount it whenever I log in")], 0) == Some(1) {
-        store::save_mount(&ops::saved(t, &q, &m.target))?;
+    let rows = [("Only now", "Until you unmount it, log out or restart"), ("Keep mounted across boots", "Mount it again whenever you log in")];
+    match can_save {
+        Err(why) => ui.msgbox("Mounted", &format!("{text}\n\nIt cannot be kept across boots: {why}.")),
+        Ok(()) if ui.menu("Mounted", &text, &rows, 0) == Some(1) => {
+            store::save_mount(&ops::saved(t, &q, &m.target))?;
+            ops::service_on()?;
+        }
+        Ok(()) => {}
     }
     Ok(())
 }
@@ -296,7 +301,7 @@ fn details(ui: &Tui, mut a: Active) {
             }
             continue;
         }
-        let r = ui.buttons("Unmount", "Back").live("Mounted disk", 1000, || {
+        let r = ui.buttons("Options", "Back").live("Mounted disk", 1000, || {
             a.refresh().ok()?;
             if a.get("state") == "needs login" {
                 return None;
@@ -317,6 +322,23 @@ fn details(ui: &Tui, mut a: Active) {
             None => return, // unmounted elsewhere
         }
         let target = a.get("target").to_string();
+        let kept = ops::kept(&a);
+        let keep = match (kept, a.get("nosave")) {
+            (true, _) => "On: mounted again whenever you log in. Select to turn it off".to_string(),
+            (false, "") => "Off: select to mount it again whenever you log in".to_string(),
+            (false, why) => format!("Not possible: {why}"),
+        };
+        let rows = [("Unmount", "Save everything and unmount it".to_string()), ("Keep mounted across boots", keep)];
+        match ui.buttons("Select", "Back").menu("Options", &target, &rows, 0) {
+            Some(0) => {}
+            Some(_) => {
+                if let Err(e) = ops::keep(&a, !kept) {
+                    ui.msgbox("It did not work", &e);
+                }
+                continue;
+            }
+            None => continue,
+        }
         if store::mounts().iter().any(|s| s.target.display().to_string() == target)
             && ui.buttons("Stop", "Keep").yesno("Automatic mount", "This disk is mounted whenever you log in. Stop doing that, too?") {
             let _ = store::forget_mount(&target);

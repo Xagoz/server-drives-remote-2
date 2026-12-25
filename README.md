@@ -71,9 +71,9 @@ File access has exactly the permissions of one ordinary user (`user=` in `/etc/r
 
 ### The client service
 
-Choose *Always* in the menu, or use `mount --save`, and the disk is mounted whenever you log in, as soon as the other computer can be reached, and again after that one has rebooted. A disk you unmount stays unmounted until the next login. `remotedisk saved` lists these mounts and `remotedisk forget DIR` removes one.
+A mounted disk stays mounted after you close remotedisk, until you unmount it, log out or restart. To have it back after that, keep it across boots: choose *Keep mounted across boots* after mounting, turn it on later under *Options* of a mounted disk (the main menu marks such disks `· kept`), or use `mount --save` or `remotedisk keep DIR`. The client service (`remotedisk.service`, a systemd user unit) then mounts it whenever you log in, as soon as the other computer can be reached, and again after that one has rebooted. A disk you unmount stays unmounted until the next login. `remotedisk saved` lists these mounts and `remotedisk forget DIR` removes one.
 
-This works for shared mode, with a key that needs no typing: one without a passphrase, or in an agent that the service can reach. `journalctl --user -u remotedisk` shows what it is waiting for. To mount at boot, before you log in, run `loginctl enable-linger`.
+The installer turns the service on for every user; keeping a disk also turns it on for you, and `update.sh` restarts it and lists the disks you keep. It works for shared mode, with a key that needs no typing: one without a passphrase, or in an agent that the service can reach. When a disk cannot be kept, the menu says why: exclusive mode needs your sudo password here, an encrypted disk its passphrase, and a disk that is not mounted on the other computer needs the server service there (or sudo without a password). `journalctl --user -u remotedisk` shows what the service is waiting for. To mount at boot, before you log in, run `loginctl enable-linger`.
 
 ## Two modes
 

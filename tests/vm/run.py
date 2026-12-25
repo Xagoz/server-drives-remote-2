@@ -682,6 +682,8 @@ def menus_mount_and_unmount(t):
     s.keys("Down", "Enter")
     s.see("Latency")
     s.keys("Tab", "Tab", "Enter")
+    s.see("Keep mounted across boots")
+    s.keys("Enter")  # Unmount
     s.see("Nothing is mounted")
     s.keys("Escape")
     s.see("ENDED 0")
@@ -732,6 +734,8 @@ def menus_exclusive_with_password_login(t):
     s.keys("bob-pw", "Enter")
     s.see("Latency")
     s.keys("Tab", "Tab", "Enter")
+    s.see("Keep mounted across boots")
+    s.keys("Enter")  # Unmount
     s.see("Nothing is mounted")
     s.keys("Escape")
     s.see("ENDED 0")
@@ -904,6 +908,56 @@ def desktop_entry_opens_the_menus(t):
 
 
 @test("service2")
+def keep_mounted_across_boots_from_the_menu(t):
+    installed(t)
+    mounted = lambda: t.a("grep -c fuse.remotedisk /proc/mounts; true").strip() == "1"
+    s = Screen(t)
+    s.see("Nothing is mounted")
+    s.keys("Enter")
+    s.see("Which computer")
+    s.keys("Enter")  # desktop, saved by the installer
+    s.see("/dev/vda")
+    s.keys("Enter")
+    s.see("Exclusive")
+    s.keys("Enter")  # shared
+    s.see("Where should it appear")
+    s.keys("Enter")
+    s.see("Keep mounted across boots")
+    s.keys("Enter")  # only now
+    s.see("(shared, connected)")
+    assert "Nothing" in t.a("remotedisk saved")
+    # Later, from its options.
+    s.keys("Down", "Enter")
+    s.see("Latency")
+    s.keys("Tab", "Tab", "Enter")
+    s.see("Off: select to mount it again")
+    s.keys("Down", "Enter")
+    s.see("Latency")
+    s.keys("Tab", "Tab", "Enter")
+    s.see("On: mounted again whenever you log in")
+    s.keys("Escape")
+    s.see("Latency")
+    s.keys("Escape")
+    s.see("(shared, connected) · kept")
+    s.keys("Escape")
+    s.see("ENDED 0")
+    t.a("tmux kill-server")
+    assert "UUID=" in t.a("remotedisk saved")
+    # Next boot: nothing mounted, and the service, which the installer turns
+    # on, mounts it at login.
+    t.a("remotedisk unmount --all; systemctl --user disable -q --now remotedisk")
+    assert not mounted()
+    out = t.a("cd ~/src; ./install.sh client --update", pty=[("password for alice", "alice-pw\n")])
+    assert "Started the client service" in out, out
+    t.until(mounted, 25, "the kept disk to be mounted")
+    t.a("remotedisk forget ~/remotedisk/desktop-DATA; remotedisk unmount --all")
+    # Exclusive mounts cannot be kept: the menu says why.
+    t.a("remotedisk mount --exclusive remotedisk@desktop DATA ~/x", pty=[SUDO_ALICE])
+    t.fails(t.a, "remotedisk keep ~/x", "sudo password here")
+    t.a("remotedisk unmount ~/x")
+
+
+@test("service2")
 def menus_connect_list_select(t):
     installed(t)
     t.a("mv ~/.config/remotedisk/hosts ~/.config/remotedisk/old; mv ~/.ssh/config ~/.ssh/config.old")
@@ -929,6 +983,8 @@ def menus_connect_list_select(t):
     s.keys("Down", "Enter")
     s.see("Latency")
     s.keys("Tab", "Tab", "Enter")
+    s.see("Keep mounted across boots")
+    s.keys("Enter")  # Unmount
     s.see("Stop doing that")
     s.keys("Enter")
     s.see("Nothing is mounted")
@@ -940,7 +996,7 @@ def menus_connect_list_select(t):
 @test("service2")
 def update_keeps_disks_mounted(t):
     installed(t)
-    t.a("remotedisk mount remotedisk@desktop DATA ~/d; echo 1 > ~/d/f")
+    t.a("remotedisk mount remotedisk@desktop DATA ~/d; echo 1 > ~/d/f; remotedisk keep ~/d")
     pid = t.a("cat $XDG_RUNTIME_DIR/remotedisk/*/pid")
     cpid = t.a("systemctl --user show -p MainPID --value remotedisk")
     spid = t.D.sh("systemctl show -p MainPID --value remotedisk-server")
@@ -963,6 +1019,7 @@ chmod 755 /etc/notsh; echo /etc/notsh >> /etc/shells; usermod -s /etc/notsh bob"
         t.D.sh("usermod -s /bin/bash bob; sed -i /notsh/d /etc/shells")
     assert "new: " in out and "a new version" in out and "building" in out, out
     assert "remotedisk is up to date" in out and "server on desktop is up to date" in out, out
+    assert "Kept mounted across boots:" in out and "/home/alice/d" in out and "not running" not in out, out
     assert t.a("tail -n 1 ~/src/update.sh") == "# changed\n"
     # Services restarted, the mounted disk never noticed.
     assert t.a("systemctl --user show -p MainPID --value remotedisk") != cpid
@@ -970,7 +1027,7 @@ chmod 755 /etc/notsh; echo /etc/notsh >> /etc/shells; usermod -s /etc/notsh bob"
     assert t.a("echo 2 >> ~/d/f; cat ~/d/f; cat $XDG_RUNTIME_DIR/remotedisk/*/pid") == "1\n2\n" + pid
     assert "connected" in t.state()
     assert "Already the newest version" in t.a("cd ~/src && PATH=~/bin:$PATH ./update.sh", pty=sudo)
-    t.a("rm -rf ~/up.git ~/other ~/bin ~/src/.git; remotedisk unmount ~/d")
+    t.a("rm -rf ~/up.git ~/other ~/bin ~/src/.git; remotedisk forget ~/d; remotedisk unmount ~/d")
 
 
 @test("service2")
