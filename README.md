@@ -110,6 +110,16 @@ remotedisk unmount ~/secret
 
 This is exclusive mode: the remote computer passes on the encrypted device as it is, and this computer gets it as `/dev/nbdN` (the note after mounting names it), owned by you until you unmount it. remotedisk refuses to unmount while it is still unlocked here, so close it first.
 
+### When a disk stops working
+
+If the connection of an exclusive disk ends while something here still uses it, for example a volume you unlocked on it yourself, the device dies under it: programs get errors and the file system turns read-only. That happens when remotedisk is stopped while it cannot unmount (logout, shutdown, a crash, or *Force*). Clean up with:
+
+```sh
+remotedisk recover          # lists what is broken, asks, then cleans up
+```
+
+or *Recover* in the menu, which appears only when there is something to recover. It unmounts what is mounted from the broken device, closes what is stacked on it (`cryptsetup`/LVM volumes), frees `/dev/nbdN`, and ends the disk's session on the remote computer, which would otherwise hold the disk there for a day. Whatever was written after the connection ended is lost already. Working mounts are left alone. It needs sudo here.
+
 ## When the connection drops
 
 Programs wait, and carry on when it is back; nothing is lost or done twice. The remote helper keeps files open for 24 hours (`--grace`). While offline, Ctrl-C works in shared mode, and `unmount` refuses unless you use `--force`, which gives up unsent data. If your login needs a password, `status` says `needs login`: use `remotedisk reconnect` or the menu.

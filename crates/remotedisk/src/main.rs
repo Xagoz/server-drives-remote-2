@@ -31,6 +31,9 @@ remotedisk - use the disks of another Linux machine over ssh
   remotedisk forget DIR                       stop mounting it automatically
   remotedisk reconnect DIR|ID                 log in again (password logins)
   remotedisk sessions HOST [--stop ID|all]    leftovers on HOST after a crash
+  remotedisk recover [--yes]                  clean up broken disks left behind
+                                              here, e.g. a still-locked disk
+                                              whose connection ended
 
 HOST is [user@]host[:port], the name of a saved computer, or a name from
 ~/.ssh/config. A saved computer brings its own key and port.
@@ -138,7 +141,7 @@ impl Args {
                 }
                 "-p" | "-J" | "-o" => r.ssh.extend([x.clone(), val(&x)?]),
                 "--cache" | "--read-ahead" | "--write-buffer" | "--grace" | "--stop" | "--name" => r.flags.push((x.clone(), val(&x)?)),
-                "--shared" | "--exclusive" | "--unmount-remote" | "--locked" | "--read-only" | "--force" | "--all" | "--save" => r.flags.push((x, String::new())),
+                "--shared" | "--exclusive" | "--unmount-remote" | "--locked" | "--read-only" | "--force" | "--all" | "--save" | "--yes" => r.flags.push((x, String::new())),
                 _ if x.starts_with('-') => return Err(format!("Unknown option {x}. See remotedisk --help")),
                 _ => r.pos.push(x),
             }
@@ -313,6 +316,38 @@ fn run(cmd: &str, a: Args) -> Res<()> {
                 }
             }
             Ok(())
+        }
+        "recover" => {
+            a.only(&["--yes"], 0, 0)?;
+            let left = ops::leftovers(ask)?;
+            if left.is_empty() {
+                println!("Nothing to recover: remotedisk left no broken disks here.");
+                return Ok(());
+            }
+            println!("Left behind when their connection ended, and broken:\n");
+            for l in &left {
+                println!("{}\n", ui::describe_leftover(l));
+            }
+            if !a.has("--yes") {
+                eprint!("Unmount and close everything on them, and free them? Whatever was written after the connection ended is lost already. [y/N] ");
+                let mut s = String::new();
+                let _ = std::io::stdin().read_line(&mut s);
+                if !s.trim().eq_ignore_ascii_case("y") && !s.trim().eq_ignore_ascii_case("yes") {
+                    return Err(ops::CANCELLED.into());
+                }
+            }
+            let mut bad = 0;
+            for l in &left {
+                match ops::recover(l, ask) {
+                    Ok(n) if n.is_empty() => println!("/dev/{}: free again.", l.dev),
+                    Ok(n) => println!("/dev/{}: free again ({n}).", l.dev),
+                    Err(e) => {
+                        eprintln!("/dev/{}: {e}", l.dev);
+                        bad += 1;
+                    }
+                }
+            }
+            if bad > 0 { Err(format!("{bad} could not be recovered")) } else { Ok(()) }
         }
         _ => Err(format!("Unknown command {cmd}.\n\n{HELP}")),
     }

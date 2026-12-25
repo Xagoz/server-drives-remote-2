@@ -6,6 +6,7 @@ mod disks;
 mod fs;
 mod nbd;
 mod pool;
+mod recover;
 mod server;
 mod session;
 
@@ -102,8 +103,24 @@ fn run(cmd: &str, a: Args) -> Res<()> {
                 target: a.get("target")?.into(),
                 remote: a.pair("remote")?,
                 local: a.pair("local")?,
+                host: a.opt("host").unwrap_or("").into(),
+                session: a.opt("session").unwrap_or("").into(),
             };
             println!("RD-OK {}", nbd::run(o)?);
+            Ok(())
+        }
+        // Needs no root: what is left over here, for `remotedisk recover`.
+        "nbd-list" => {
+            for d in recover::list() {
+                let stack: Vec<String> = d.stack.iter().map(|(dev, m)| if m.is_empty() { dev.clone() } else { format!("{dev} on {}", m.join(", ")) }).collect();
+                let r = |k: &str| quote_kv(d.record.get(k).map(String::as_str).unwrap_or(""));
+                println!("RD-NBD dev=\"{}\" state=\"{}\" known=\"{}\" owner=\"{}\" user=\"{}\" host=\"{}\" session=\"{}\" target=\"{}\" stack=\"{}\"",
+                    d.name, d.state, d.known as u8, d.owner, r("user"), r("host"), r("session"), r("target"), quote_kv(&stack.join(" | ")));
+            }
+            Ok(())
+        }
+        "nbd-recover" => {
+            println!("RD-OK note=\"{}\"", quote_kv(&recover::recover(a.get("dev")?)?));
             Ok(())
         }
         _ => Err("this program is started by remotedisk".into()),

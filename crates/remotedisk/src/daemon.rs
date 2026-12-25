@@ -181,7 +181,12 @@ pub fn main(dir: &Path) -> Res<()> {
             libc::sigaddset(&mut set, libc::SIGINT);
             let mut sig = 0;
             libc::sigwait(&set, &mut sig);
-            let _ = d.unmount(true);
+            // Logout, shutdown, or someone stopping us: save everything and
+            // unmount properly if possible. Forcing loses unsaved writes,
+            // and breaks what the user stacked on an exclusive disk.
+            if d.unmount(false).is_err() {
+                let _ = d.unmount(true);
+            }
         });
     }
     if let Some(f) = d.fuse.clone() {

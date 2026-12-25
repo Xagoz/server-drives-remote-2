@@ -349,7 +349,7 @@ pub fn mount(mut conn: Conn, q: &Request, ask: &dyn Ask) -> Res<Mounted> {
 
     // 3. Exclusive: the kernel's block device needs root here, too.
     if let (true, Ok(d)) = (q.exclusive, &q.what) {
-        let r = local_root(&dir, d, &info, q, &target, (uid, gid), &conn, ask);
+        let r = local_root(&dir, d, &info, q, &target, (uid, gid), &conn, &session, ask);
         match r {
             Ok(n) => note = n,
             Err(e) => {
@@ -362,9 +362,7 @@ pub fn mount(mut conn: Conn, q: &Request, ask: &dyn Ask) -> Res<Mounted> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn local_root(dir: &Path, d: &Disk, info: &Conf, q: &Request, target: &Path, me: (u32, u32), conn: &Conn, ask: &dyn Ask) -> Res<String> {
-    let arch = Command::new("uname").arg("-m").output().ctx("uname")?;
-    let helper = helper_path(String::from_utf8_lossy(&arch.stdout).trim())?;
+fn local_root(dir: &Path, d: &Disk, info: &Conf, q: &Request, target: &Path, me: (u32, u32), conn: &Conn, session: &str, ask: &dyn Ask) -> Res<String> {
     let ids = conn.ssh.helper("whoami", None)?;
     let remote = ids.iter().find_map(|l| l.strip_prefix("RD-ID ")).ok_or("no remote user id")?.to_string();
     let g = |k: &str| info.get(k).cloned().unwrap_or_default();
@@ -372,23 +370,95 @@ fn local_root(dir: &Path, d: &Disk, info: &Conf, q: &Request, target: &Path, me:
         ("--sock", dir.join("nbd").display().to_string()), ("--size", g("size")), ("--bs", g("bs")), ("--rota", g("rota")),
         ("--discard", g("discard")), ("--ro", (q.ro as u8).to_string()), ("--fstype", info.get("fstype").cloned().unwrap_or(d.fstype.clone())),
         ("--target", target.display().to_string()), ("--remote", remote), ("--local", format!("{}:{}", me.0, me.1)),
+        ("--host", conn.ssh.target.host.clone()), ("--session", session.to_string()),
     ].into_iter().flat_map(|(k, v)| [k.to_string(), v]).collect();
-    let root = me.0 == 0;
-    let free = root || Command::new("sudo").args(["-n", "true"]).stdin(Stdio::null()).output().is_ok_and(|o| o.status.success());
+    let mut a = vec!["nbd-run".to_string()];
+    a.extend(args);
+    let l = local_helper(&a, true, ask)?;
+    Ok(l.iter().find_map(|l| l.strip_prefix("RD-OK ")).and_then(|l| parse_kv(l).remove("note")).unwrap_or_default())
+}
+
+/// Run the helper on this computer, as root (`sudo`) or as ourselves.
+fn local_helper(args: &[String], root: bool, ask: &dyn Ask) -> Res<Vec<String>> {
+    let arch = Command::new("uname").arg("-m").output().ctx("uname")?;
+    let helper = helper_path(String::from_utf8_lossy(&arch.stdout).trim())?;
+    let me = unsafe { libc::getuid() } == 0;
+    let sudo = root && !me;
+    let free = !sudo || Command::new("sudo").args(["-n", "true"]).stdin(Stdio::null()).output().is_ok_and(|o| o.status.success());
     with_password("sudo password on THIS computer", ask, free, |p| {
-        let mut c = if root { Command::new(&helper) } else { Command::new("sudo") };
-        if !root {
+        let mut c = if sudo { Command::new("sudo") } else { Command::new(&helper) };
+        if sudo {
             c.args(if p.is_empty() { &["-n", "--"][..] } else { &["-S", "-p", "", "--"][..] }).arg(&helper);
         }
         let mut run = || -> Res<_> {
-            let mut c = c.arg("nbd-run").args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ctx("sudo")?;
+            let mut c = c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ctx("sudo")?;
             let _ = c.stdin.take().unwrap().write_all(format!("{p}\n").as_bytes());
             c.wait_with_output().ctx("sudo")
         };
         let o = run().map_err(HelperErr::Msg)?;
-        let l = parse_helper(o.status.code().unwrap_or(255), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr), !root)?;
-        Ok(l.iter().find_map(|l| l.strip_prefix("RD-OK ")).and_then(|l| parse_kv(l).remove("note")).unwrap_or_default())
+        parse_helper(o.status.code().unwrap_or(255), &String::from_utf8_lossy(&o.stdout), &String::from_utf8_lossy(&o.stderr), sudo)
     })
+}
+
+/// An nbd device that remotedisk left behind, broken.
+pub struct Leftover {
+    pub dev: String,
+    /// Known from remotedisk's record, not only by its looks.
+    pub known: bool,
+    pub host: String,
+    pub session: String,
+    pub target: String,
+    /// What sits on it, the top first, and where that is mounted.
+    pub stack: String,
+    /// Its mount still runs, but the remote session is gone for good.
+    pub lost: Option<Active>,
+}
+
+/// Every broken nbd device of remotedisk's here. Needs no root.
+pub fn leftovers(ask: &dyn Ask) -> Res<Vec<Leftover>> {
+    let me = unsafe { libc::getuid() }.to_string();
+    let active = active()?;
+    let mut v = Vec::new();
+    for l in local_helper(&["nbd-list".into()], false, ask)? {
+        let Some(l) = l.strip_prefix("RD-NBD ") else { continue };
+        let m = parse_kv(l);
+        let g = |k: &str| m.get(k).cloned().unwrap_or_default();
+        // Another user's is theirs to deal with.
+        if !g("user").is_empty() && g("user").split(':').next() != Some(&me) && me != "0" {
+            continue;
+        }
+        let lost = active.iter().find(|a| !g("session").is_empty() && a.get("session") == g("session") && a.get("state") == "lost").cloned();
+        if g("state") == "working" && lost.is_none() {
+            continue; // fine, or on its way back
+        }
+        v.push(Leftover { dev: g("dev"), known: g("known") == "1", host: g("host"), session: g("session"), target: g("target"), stack: g("stack"), lost });
+    }
+    Ok(v)
+}
+
+/// Take a leftover apart here, and end its session on the remote computer,
+/// which otherwise keeps the disk for a day. Returns what happened.
+pub fn recover(l: &Leftover, ask: &dyn Ask) -> Res<String> {
+    if let Some(a) = &l.lost {
+        let _ = unmount(a, true);
+    }
+    let r = local_helper(&["nbd-recover".into(), "--dev".into(), l.dev.clone()], true, ask)?;
+    let mut note = r.iter().find_map(|l| l.strip_prefix("RD-OK ")).and_then(|l| parse_kv(l).remove("note")).unwrap_or_default();
+    let _ = active(); // clears what dead mounts left in the runtime directory
+    if !l.host.is_empty() && !l.session.is_empty() {
+        let done = connect(crate::store::complete(Target { host: l.host.clone(), opts: vec![] }), ask).and_then(|c| {
+            match sessions(&c)?.iter().any(|(id, _)| *id == l.session) {
+                true => stop_session(&c, &l.session).map(|_| true),
+                false => Ok(false),
+            }
+        });
+        match done {
+            Ok(true) => note.push_str(&format!("; ended its session on {}", l.host)),
+            Ok(false) => {}
+            Err(e) => note.push_str(&format!("; could not reach {h} ({e}). Its session there may still hold the disk: remotedisk sessions {h} --stop {}", l.session, h = l.host)),
+        }
+    }
+    Ok(note.trim_start_matches("; ").to_string())
 }
 
 fn spawn_daemon(dir: &Path) -> Res<()> {

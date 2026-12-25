@@ -55,15 +55,59 @@ pub fn run(mut first: Option<Target>) -> Res<()> {
         for m in &mounts {
             rows.push((m.get("target").into(), format!("{} ({}, {})", m.get("source"), m.get("mode"), m.get("state"))));
         }
+        // Broken devices left behind: offered only when there are some.
+        let left = ops::leftovers(&Ui(&ui)).unwrap_or_default();
+        if !left.is_empty() {
+            rows.push(("Recover".into(), format!("{} broken disk{} left behind: clean up", left.len(), if left.len() == 1 { "" } else { "s" })));
+        }
         let text = if mounts.is_empty() { "Nothing is mounted." } else { "Select a mount to see details or unmount it." };
         let Some(i) = ui.buttons("Select", "Quit").menu("Remote Disks", text, &rows, last.min(rows.len() - 1)) else { return Ok(()) };
         last = i;
         if i == 0 {
             report(&ui, choose_host(&ui).and_then(|t| t.map_or(Ok(()), |t| browse(&ui, t))));
+        } else if i > mounts.len() {
+            recover(&ui, &left);
+            last = 0;
         } else {
             details(&ui, mounts[i - 1].clone());
         }
     }
+}
+
+fn recover(ui: &Tui, left: &[ops::Leftover]) {
+    let list: Vec<String> = left.iter().map(describe_leftover).collect();
+    let t = format!("These were left behind when their connection ended, and no longer work:\n\n{}\n\nUnmount and close everything on them, and free them? Whatever was written to them after the connection ended is lost already.", list.join("\n\n"));
+    if !ui.buttons("Recover", "Back").yesno("Recover", &t) {
+        return;
+    }
+    let mut out = Vec::new();
+    for l in left {
+        ui.infobox("Please wait", &format!("Recovering /dev/{}...", l.dev));
+        out.push(match ops::recover(l, &Ui(ui)) {
+            Ok(n) if n.is_empty() => format!("/dev/{}: free again.", l.dev),
+            Ok(n) => format!("/dev/{}: free again ({n}).", l.dev),
+            Err(e) => format!("/dev/{}: {e}", l.dev),
+        });
+    }
+    ui.msgbox("Recover", &out.join("\n\n"));
+}
+
+/// One leftover, in words.
+pub fn describe_leftover(l: &ops::Leftover) -> String {
+    let mut s = format!("/dev/{}", l.dev);
+    if !l.host.is_empty() {
+        s.push_str(&format!(" from {}", l.host));
+    }
+    if !l.target.is_empty() {
+        s.push_str(&format!(", for {}", l.target));
+    }
+    if l.lost.is_some() {
+        s.push_str(" (its session on the remote computer is gone)");
+    } else if !l.known {
+        s.push_str(" (no record of it, but it looks like one of remotedisk's)");
+    }
+    s.push_str(&format!("\n  on it: {}", l.stack));
+    s
 }
 
 fn report(ui: &Tui, r: Res<()>) {
@@ -281,6 +325,10 @@ fn details(ui: &Tui, mut a: Active) {
         match ops::unmount(&a, false) {
             Ok(None) => return,
             Ok(Some(w)) => return ui.msgbox("Unmounted, but", &w),
+            // Unlocked or mounted here by hand: forcing would break that.
+            Err(e) if e.contains("still unlocked here") || e.contains("still in use here") => {
+                return ui.msgbox("Could not unmount", &format!("{e}\n\nThen unmount it here again. If it stopped working already, Recover in the main menu cleans up."));
+            }
             Err(e) => {
                 let t = format!("{e}\n\nForce it? Programs using the disk will get errors, and unsaved data may be lost.");
                 if ui.buttons("Force", "Back").yesno("Could not unmount", &t) {

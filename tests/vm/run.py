@@ -75,10 +75,11 @@ class T:
             "remote files": self.b("ls -A ~/.cache/remotedisk 2>/dev/null; true"),
             "remote sockets": self.D.sh("grep remotedisk /proc/net/unix; true"),
             "local mounts": self.L.sh("grep -E 'fuse.remotedisk|nbd' /proc/mounts; true"),
-            "local processes": self.L.sh("pgrep -a 'remotedisk|ssh|helper'; true"),
+            # Whole names: kernel threads have names like vmap_drain_helpers.
+            "local processes": self.L.sh("pgrep -a -x 'remotedisk|ssh|helper-[a-z0-9_]+'; true"),
             "local files": self.a("ls -A $XDG_RUNTIME_DIR/remotedisk ~/remotedisk 2>/dev/null; true").replace("/run/user/1000/remotedisk:", ""),
             "mount points": self.a("ls -d ~/? 2>/dev/null; true"),
-            "nbd devices": self.L.sh("cat /sys/block/nbd*/pid 2>/dev/null; true"),
+            "nbd devices": self.L.sh("cat /sys/block/nbd*/pid 2>/dev/null; ls /sys/block/nbd*/holders /run/remotedisk-nbd 2>/dev/null | grep -v -e '^/' -e '^$'; true"),
             "firewalled connection attempts": self.D.sh("nft list counter inet fw rejected | grep 'packets [1-9]'; true"),
             "open ports": self.D.sh("ss -Htlnu | grep -v ':22 '; true") + self.L.sh("ss -Htlnu; true"),
         }
@@ -232,6 +233,16 @@ def takes_the_disk_over_and_gives_it_back(t):
     assert t.D.sh("cd /srv/media; stat -c %U:%G new t/over").split() == ["bob:bob"] * 2
     assert t.D.sh("sha256sum < /srv/media/rnd") == t.a("cat ~/sum")
     t.D.sh("cd /srv/media; rm -r t rnd new bobs carols; umount /srv/media; e2fsck -fn /dev/vdb; mount -o noatime /dev/vdb /srv/media")
+
+
+@test("exclusive")
+def stopping_it_saves_everything(t):
+    # Logout or shutdown: unsaved writes reach the desktop before it ends.
+    t.mount("--exclusive desk DATA ~/x")
+    t.a("dd if=/dev/urandom of=~/x/rnd bs=1M count=64 status=none; sha256sum < ~/x/rnd > ~/sum")
+    t.a("kill -TERM $(cat $XDG_RUNTIME_DIR/remotedisk/*/pid)")
+    t.until(lambda: "Nothing is mounted" in t.state(), 60, "the unmount")
+    assert t.D.sh("mount /dev/vda /mnt; sha256sum < /mnt/rnd; rm /mnt/rnd; umount /mnt") == t.a("cat ~/sum")
 
 
 @test("exclusive")
@@ -447,6 +458,107 @@ def encrypted_disk_passed_on_locked(t):
     t.a("remotedisk unmount ~/k")
     assert t.L.sh(f"stat -c %U {nbd}").strip() == "root"
     luks_locked_again(t, dev, "new\n")
+
+
+def stuck_nbd(t, dev):
+    """A disk passed on locked, then unlocked and mounted here by hand."""
+    out = t.a(f"remotedisk mount --locked desk {dev} ~/k", pty=[SUDO_BOB, SUDO_ALICE])
+    nbd = nbd_of(out)
+    t.L.sh(f"modprobe dm_crypt; printf %s '{LUKS_PW}' | cryptsetup open --key-file=- {nbd} mine; mount /dev/mapper/mine /mnt; echo before > /mnt/g; sync")
+    return nbd
+
+
+def recovered(t, nbd, out):
+    """Nothing is left of the broken device here."""
+    assert f"{nbd}: free again" in out, out
+    assert t.L.sh("findmnt /mnt", ok=False).rc != 0
+    assert "mine" not in t.L.sh("ls /dev/mapper")
+    n = nbd.split("/")[-1]
+    assert t.L.sh(f"ls /sys/block/{n}/holders; ls /run/remotedisk-nbd 2>/dev/null; stat -c %U {nbd}") == "root\n"
+    assert "Nothing to recover" in t.a("remotedisk recover")
+
+
+@test("luks")
+def stuck_locked_disk_is_recovered(t):
+    dev = luks_disk(t)
+    nbd = stuck_nbd(t, dev)
+    assert "Nothing to recover" in t.a("remotedisk recover")  # it works
+    # Logout or shutdown: the background process is told to stop. It cannot
+    # unmount properly while the volume is unlocked here, so it has to go.
+    t.a("kill -TERM $(cat $XDG_RUNTIME_DIR/remotedisk/*/pid)")
+    t.until(lambda: "Nothing is mounted" in t.state(), 30, "the mount to end")
+    # Broken: the device under it is gone.
+    assert t.L.sh("dd if=/dev/zero of=/mnt/h bs=4k count=1 oflag=direct status=none", ok=False).rc != 0
+    # A new mount must not pick the broken device.
+    out = t.a("remotedisk mount --exclusive desk DATA ~/x", pty=[SUDO_BOB, SUDO_ALICE])
+    assert t.a("findmnt -n -o SOURCE ~/x").strip() != nbd, out
+    t.a("remotedisk unmount ~/x")
+    out = t.a("echo n | remotedisk recover", ok=False).out
+    assert nbd in out and "/dev/mapper/mine on /mnt" in out and "from desk, for /home/alice/k" in out, out
+    out = t.a("remotedisk recover --yes", pty=[SUDO_ALICE, SUDO_BOB])
+    recovered(t, nbd, out)
+    # It ended its session on the desktop itself, while stopping.
+    assert "No sessions" in t.a("remotedisk sessions desk", pty=[SUDO_BOB])
+    luks_locked_again(t, dev, None)
+
+
+@test("luks")
+def stuck_disk_after_a_crash(t):
+    dev = luks_disk(t)
+    nbd = stuck_nbd(t, dev)
+    # Its session on the desktop keeps waiting for it, and holds the disk.
+    t.a("kill -KILL $(cat $XDG_RUNTIME_DIR/remotedisk/*/pid)")
+    t.until(lambda: "Nothing is mounted" in t.state(), 30, "the mount to end")
+    assert "No sessions" not in t.a("remotedisk sessions desk", pty=[SUDO_BOB])
+    out = t.a("remotedisk recover --yes", pty=[SUDO_ALICE, SUDO_BOB])
+    recovered(t, nbd, out)
+    assert "ended its session on desk" in out, out
+    assert "No sessions" in t.a("remotedisk sessions desk", pty=[SUDO_BOB])
+    luks_locked_again(t, dev, None)
+
+
+@test("luks")
+def menus_offer_recover(t):
+    dev = luks_disk(t)
+    nbd = stuck_nbd(t, dev)
+    t.a("kill -KILL $(cat $XDG_RUNTIME_DIR/remotedisk/*/pid)")
+    t.until(lambda: "Nothing is mounted" in t.state(), 30, "the mount to end")
+    s = Screen(t)
+    s.see("1 broken disk left behind")
+    s.keys("Down", "Enter")
+    s.see("left behind when their connection")
+    s.see("/dev/mapper/mine on /mnt")
+    s.keys("Enter")
+    s.see("THIS computer")
+    s.keys("alice-pw", "Enter")
+    s.see("free again")
+    s.keys("Enter")
+    s.see("Nothing is mounted")
+    assert "broken disk" not in s.show()
+    s.keys("Escape")
+    s.see("ENDED 0")
+    t.a("tmux kill-server")
+    recovered(t, nbd, f"{nbd}: free again")
+    assert "No sessions" in t.a("remotedisk sessions desk", pty=[SUDO_BOB])
+    luks_locked_again(t, dev, None)
+
+
+@test("luks")
+def stuck_disk_without_a_record(t):
+    """Left behind by an older remotedisk, which kept no record."""
+    dev = luks_disk(t)
+    nbd = stuck_nbd(t, dev)
+    t.L.sh("rm /run/remotedisk-nbd/*")
+    t.a("kill -KILL $(cat $XDG_RUNTIME_DIR/remotedisk/*/pid)")
+    t.until(lambda: "Nothing is mounted" in t.state(), 30, "the mount to end")
+    assert t.L.sh("dd if=/dev/zero of=/mnt/h bs=4k count=1 oflag=direct status=none", ok=False).rc != 0
+    out = t.a("echo n | remotedisk recover", ok=False).out
+    assert nbd in out and "looks like one of remotedisk's" in out, out
+    out = t.a("remotedisk recover --yes", pty=[SUDO_ALICE])
+    recovered(t, nbd, out)
+    # Without a record, its session on the desktop is unknown: ended by hand.
+    t.a("remotedisk sessions desk --stop all", pty=[SUDO_BOB])
+    luks_locked_again(t, dev, None)
 
 
 # ------------------------------------------------------- no known file system

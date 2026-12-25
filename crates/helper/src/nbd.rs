@@ -13,7 +13,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{disks, session::daemonize};
+use crate::{disks, recover, session::daemonize};
 
 const SET_SOCK: u64 = 0xab00;
 const SET_BLKSIZE: u64 = 0xab01;
@@ -36,6 +36,9 @@ pub struct Opts {
     /// Remote and local (uid, gid) that should be treated as the same person.
     pub remote: (u32, u32),
     pub local: (u32, u32),
+    /// Only for the record that `remotedisk recover` reads.
+    pub host: String,
+    pub session: String,
 }
 
 fn ctl(fd: &File, req: u64, v: u64) -> Res<()> {
@@ -55,7 +58,8 @@ fn free_device(sock: RawFd) -> Res<(File, String)> {
         if !Path::new("/sys/block").join(&n).exists() {
             break;
         }
-        if Path::new("/sys/block").join(&n).join("pid").exists() {
+        // Served, or broken with something still on it: never reuse that.
+        if Path::new("/sys/block").join(&n).join("pid").exists() || recover::taken(&n) {
             continue;
         }
         let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(format!("/dev/{n}")) else { continue };
@@ -190,20 +194,33 @@ pub fn run(o: Opts) -> Res<String> {
         let raw = fstype.is_empty();
         let pc = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         let was = std::fs::metadata(&path).map(|m| (m.uid(), m.gid())).unwrap_or((0, 0));
+        recover::write_record(&name, &[
+            ("user", format!("{}:{}", o.local.0, o.local.1)), ("owner", format!("{}:{}", was.0, was.1)),
+            ("target", o.target.display().to_string()), ("host", o.host.clone()), ("session", o.session.clone()),
+        ]);
+        // Free again, or left in use (and so broken) when the connection
+        // ended under it: then `remotedisk recover` needs the record.
+        let release = || {
+            if !in_use(&path) {
+                recover::remove_record(&name);
+            }
+        };
         if raw {
             if let Err(e) = cvt(unsafe { libc::chown(pc.as_ptr(), o.local.0, o.local.1) }).ctx("chown") {
                 let _ = ctl(&dev, DISCONNECT, 0);
                 let _ = nbd.join();
+                release();
                 return Err(e);
             }
             note = if locked {
-                format!("It is encrypted and still locked, so nothing is mounted at {t}. The disk is {p}, which is yours until you unmount it. Unlock it with your file manager, or: sudo cryptsetup open {p} NAME, then mount /dev/mapper/NAME. Close it again (sudo cryptsetup close NAME) before you unmount it here.", t = o.target.display(), p = path.display())
+                format!("It is encrypted and still locked, so nothing is mounted at {t}. The disk is {p}, which is yours until you unmount it. Unlock it with your file manager, or: sudo cryptsetup open {p} NAME, then mount /dev/mapper/NAME. Close it again (sudo cryptsetup close NAME) before you unmount it here. If it ever stops working, remotedisk recover cleans up.", t = o.target.display(), p = path.display())
             } else {
                 format!("No file system was recognized, so nothing is mounted at {}. The disk is {}, which is yours until you unmount it.", o.target.display(), path.display())
             };
         } else if let Err(e) = disks::mount_dev(&path, &o.target, &fstype, o.local.0, o.local.1, o.ro) {
             let _ = ctl(&dev, DISCONNECT, 0);
             let _ = nbd.join();
+            release();
             return Err(e);
         }
         // The next user of this device must not inherit our access.
@@ -254,6 +271,7 @@ pub fn run(o: Opts) -> Res<String> {
             give_back();
             let _ = ctl(&dev, DISCONNECT, 0);
             let _ = nbd.join();
+            release();
             let _ = writeln!(&control, "{}", if ok { "ok" } else { "ok-unsynced" });
             return Ok(());
         }
@@ -262,6 +280,7 @@ pub fn run(o: Opts) -> Res<String> {
         let _ = ctl(&dev, DISCONNECT, 0);
         unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
         let _ = nbd.join();
+        release();
         Ok(())
     })
 }
